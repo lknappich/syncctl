@@ -122,9 +122,12 @@ ensure_user() {
 		say "creating system user $SVC_USER"
 		useradd --system --user-group --home-dir "$SVC_HOME" --create-home --shell /usr/sbin/nologin "$SVC_USER"
 	fi
-	install -d -m 0700 -o "$SVC_USER" -g "$SVC_USER" "$SVC_HOME/.ssh"
-	if [[ ! -f $SVC_HOME/.ssh/id_ed25519 ]]; then
+	# The service user owns its home, so everything below it is done as
+	# that user: root following a planted symlink here would hand the
+	# user whatever the link points at.
+	if ! runuser -u "$SVC_USER" -- test -f "$SVC_HOME/.ssh/id_ed25519"; then
 		say "creating an SSH key for $SVC_USER"
+		runuser -u "$SVC_USER" -- mkdir -p -m 0700 "$SVC_HOME/.ssh"
 		runuser -u "$SVC_USER" -- ssh-keygen -q -t ed25519 -N '' -C "$SVC_USER@$(hostname)" -f "$SVC_HOME/.ssh/id_ed25519"
 	fi
 	install -d -m 0750 -o root -g "$SVC_USER" "$ETC_DIR"
@@ -173,7 +176,7 @@ main() {
 syncctl's SSH public key (add it to authorized_keys on the primary and
 on this secondary, together with the sudoers allowlist in SECURITY.md):
 
-  $(cat "$SVC_HOME/.ssh/id_ed25519.pub")
+  $(runuser -u "$SVC_USER" -- cat "$SVC_HOME/.ssh/id_ed25519.pub")
 
 MSG
 	if ! systemctl is-enabled --quiet syncctl 2>/dev/null; then
