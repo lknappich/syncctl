@@ -79,6 +79,35 @@ and the honest limits of each strategy.
 
 ## Quickstart
 
+Run syncctl on the **secondary** GitLab server: `pg setup` and the git
+`rsync` both work on its local disk. Releases after v1.1.1 carry a setup
+script:
+
+```sh
+curl -fsSLO https://github.com/lknappich/syncctl/releases/latest/download/install.sh
+less install.sh    # read it before running it as root
+sudo bash install.sh
+```
+
+To check the script first (needs [`gh`](https://cli.github.com/)):
+
+```sh
+gh release download --repo lknappich/syncctl --pattern install.sh --pattern '*_checksums.txt'
+sha256sum --check --ignore-missing syncctl_*_checksums.txt
+gh attestation verify syncctl_*_checksums.txt --repo lknappich/syncctl
+```
+
+The script downloads and verifies the newest release, installs it with a
+systemd unit, creates a `syncctl` user with an SSH key, writes the config
+with `syncctl init` and the secrets to a root-only
+`/etc/syncctl/syncctl.env`, offers to pin the SSH host keys, and starts
+the service once `doctor` passes. It never bootstraps PostgreSQL itself,
+because that deletes the secondary's data directory; it tells you when
+to. Run it again to update; `--version vX.Y.Z` picks a release and
+`--archive FILE` installs offline.
+
+### Manual setup
+
 ```sh
 # 1. Generate a config via the interactive wizard.
 syncctl init -o config.yaml

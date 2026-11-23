@@ -54,6 +54,10 @@ dockers_v2:
       - linux/amd64
       - linux/arm64
 
+checksum:
+  extra_files:
+    - glob: ./scripts/install.sh
+
 changelog:
   sort: asc
   filters:
@@ -74,6 +78,8 @@ release:
   # written its notes. Target that draft instead of creating a second one.
   # mode defaults to keep-existing, so the generated notes are preserved.
   use_existing_draft: true
+  extra_files:
+    - glob: ./scripts/install.sh
 
 sboms:
   - id: default
