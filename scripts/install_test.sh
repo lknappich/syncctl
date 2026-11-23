@@ -84,6 +84,14 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	expect_success "second install succeeds" sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz"
 	expect_success "second install keeps the ssh key" test "$(sudo sha256sum "$pubkey")" = "$key_before"
 	expect_success "second install leaves an identical binary alone" test "$(stat -c %Y "$BIN")" = "$bin_before"
+	victim=$(sudo mktemp -d)
+	sudo runuser -u "$SVC_USER" -- mv "$SVC_HOME/.ssh" "$SVC_HOME/.ssh.real"
+	sudo runuser -u "$SVC_USER" -- ln -s "$victim" "$SVC_HOME/.ssh"
+	sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" >/dev/null 2>&1 || true
+	expect_success "re-run does not chown a path the service user planted" test "$(sudo stat -c '%U %a' "$victim")" = "root 700"
+	sudo runuser -u "$SVC_USER" -- rm "$SVC_HOME/.ssh"
+	sudo runuser -u "$SVC_USER" -- mv "$SVC_HOME/.ssh.real" "$SVC_HOME/.ssh"
+	sudo rmdir "$victim"
 	expect_failure "install from archive without unit fails" sudo bash "$repo/scripts/install.sh" --archive "$work/without-unit.tar.gz"
 	expect_success "failed install leaves the binary alone" test "$(stat -c %Y "$BIN")" = "$bin_before"
 else
