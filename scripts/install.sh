@@ -186,6 +186,7 @@ ssh_endpoints() {
 write_env_file() {
 	local file=$1 name value
 	shift
+	rm -f "$file.new"
 	(umask 077 && : >"$file.new")
 	while (($#)); do
 		name=$1 value=$2
@@ -272,9 +273,11 @@ configure() {
 		fi
 		say "creating $CONFIG; secrets are asked for afterwards"
 		"$BIN" init -o "$CONFIG" </dev/tty >/dev/tty || die "syncctl init failed"
-		chown "root:$SVC_USER" "$CONFIG"
-		chmod 0640 "$CONFIG"
 	fi
+	# The service runs as $SVC_USER and must read the config, which holds
+	# no secrets, however it was created.
+	chown "root:$SVC_USER" "$CONFIG"
+	chmod 0640 "$CONFIG"
 	if [[ ! -f $ENV_FILE ]]; then
 		if ! has_tty; then
 			say "no $ENV_FILE yet; run it interactively to enter the secrets"
