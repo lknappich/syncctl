@@ -93,6 +93,9 @@ write_env_file "$work/env" WEIRD "$weird" PLAIN plain
 expect_success "env file is private" test "$(stat -c %a "$work/env")" = 600
 expect_success "a secret with quotes, dollar, backslash and backtick survives bash" \
 	test "$(bash -c 'set -a; . "$1"; printf %s "$WEIRD"' _ "$work/env")" = "$weird"
+(umask 022 && printf 'stale' >"$work/env3.new")
+write_env_file "$work/env3" A b
+expect_success "a stale temp file does not widen the env file's mode" test "$(stat -c %a "$work/env3")" = 600
 expect_failure "a secret with a newline is refused" write_env_file "$work/env2" BAD $'a\nb'
 cp "$work/cfg.yaml" "$work/cfg-ssh.yaml"
 expect_success "known_hosts setting is added when there is no ssh section" add_known_hosts_setting "$work/cfg-ssh.yaml"
@@ -129,7 +132,7 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 		grep -q 'run it interactively' <(sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" </dev/null 2>&1)
 	expect_failure "unconfigured install leaves the service disabled" systemctl is-enabled --quiet syncctl
 	sed -e 's/^\(\s*host:\).*/\1 127.0.0.1/' -e 's/^\(\s*ssh_host:\).*/\1 127.0.0.1:1/' "$repo/deploy/config.example.yaml" >"$work/config.yaml"
-	sudo install -m 0640 -o root -g "$SVC_USER" "$work/config.yaml" "$CONFIG"
+	sudo install -m 0600 -o root -g root "$work/config.yaml" "$CONFIG"
 	write_env_file "$work/env-root" PG_CTRL_PASSWORD a PG_REPL_PASSWORD b SEC_REPL_PASSWORD c S3_AK d S3_SK e WEIRD "$weird"
 	sudo install -m 0600 -o root -g root "$work/env-root" "$ENV_FILE"
 	expect_success "systemd reads a tricky secret unchanged" \
@@ -137,6 +140,9 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" </dev/null >"$work/configured.out" 2>&1 || true
 	expect_success "configured run validates the config" grep -q 'configuration is valid' "$work/configured.out"
 	expect_failure "failing doctor without a terminal does not start the service" systemctl is-active --quiet syncctl
+	expect_success "an admin-written config becomes readable by the service" test "$(sudo stat -c '%U:%G %a' "$CONFIG")" = "root:$SVC_USER 640"
+	expect_success "the service user sees the secrets" \
+		test "$(sudo bash -c "source '$repo/scripts/install.sh'; with_env runuser -u $SVC_USER -- printenv S3_SK")" = e
 	expect_success "env file stays root-only" test "$(sudo stat -c '%U:%G %a' "$ENV_FILE")" = "root:root 600"
 	expect_failure "host keys are not pinned without confirmation" sudo test -e "$KNOWN_HOSTS"
 else
