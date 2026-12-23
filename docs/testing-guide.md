@@ -264,8 +264,9 @@ To reverse (make the old primary a secondary again):
 ./bin/syncctl adopt-as-secondary --old-primary-ssh <old_primary:22> -c config.yaml
 ```
 
-It asks PostgreSQL on both sites first and changes nothing unless the new
-primary took over last. A stopped PostgreSQL on the old primary is fine.
+Stop GitLab on the old primary first (`sudo gitlab-ctl stop`). The command
+asks both sites and changes nothing if the new primary was not promoted, or
+if PostgreSQL on the old one is still writable.
 
 ### Step 12: Generate a runbook for your environment
 

@@ -71,23 +71,25 @@ func TestAdoptDryRunRunsNothing(t *testing.T) {
 }
 
 // After a second failover, back to the first site, the site left over from
-// the first one is still writable and on a later timeline too. Naming the
-// two the wrong way round would wipe the one that is serving.
-func TestAdoptAsksTheOldPrimaryToo(t *testing.T) {
+// the first one is still writable and promoted too. Naming the two the wrong
+// way round would wipe the one that is serving.
+func TestAdoptRefusesUnlessTheOldPrimaryIsDown(t *testing.T) {
 	for name, tc := range map[string]struct {
-		oldPrimary string
-		want       string // empty: adopt goes ahead
+		oldPrimary, oldProcess string
+		want                   string // empty: adopt goes ahead
 	}{
-		"stopped":            {"", ""},
-		"came back":          {"00000001", ""},
-		"already a standby":  {"standby", ""},
-		"promoted later":     {"00000003", "may be the site that is serving"},
-		"promoted as often":  {"00000002", "may be the site that is serving"},
-		"crash recovery":     {"FATAL:  the database system is starting up", "sudo gitlab-ctl stop"},
-		"not allowed to ask": {"sudo: a password is required", "SECURITY.md"},
+		"stopped":            {"", "", ""},
+		"already a standby":  {"standby", "", ""},
+		"writable":           {"00000002", "", "sudo gitlab-ctl stop"},
+		"after pg_upgrade":   {"00000001", "", "sudo gitlab-ctl stop"},
+		"crash recovery":     {"FATAL:  the database system is starting up", "", "sudo gitlab-ctl stop"},
+		"not allowed to ask": {"sudo: a password is required", "", "SECURITY.md"},
+		"other port":         {"", "0", "postgres.port"},
+		"processes hidden":   {"", "hidden", "cannot tell"},
+		"no pgrep":           {"", "127", "cannot tell"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &fakeSites{timeline: 2, oldPrimary: tc.oldPrimary}
+			f := &fakeSites{timeline: 2, oldPrimary: tc.oldPrimary, oldProcess: tc.oldProcess}
 			fc := drillController(f)
 			fc.SetWipePGData(true)
 			err := fc.AdoptAsSecondary(context.Background(), "p.example:22", "s")
@@ -104,5 +106,14 @@ func TestAdoptAsksTheOldPrimaryToo(t *testing.T) {
 				t.Fatalf("changed %q", got)
 			}
 		})
+	}
+}
+
+// pg_upgrade resets the timeline, so a site that did take over can look like
+// one that never did. The operator has to learn that, and what to do.
+func TestAdoptExplainsTimelineOneAfterAnUpgrade(t *testing.T) {
+	err := drillController(&fakeSites{timeline: 1}).AdoptAsSecondary(context.Background(), "p.example:22", "s")
+	if err == nil || !strings.Contains(err.Error(), "pg_upgrade") || !strings.Contains(err.Error(), "pg_basebackup") {
+		t.Fatalf("err = %v", err)
 	}
 }

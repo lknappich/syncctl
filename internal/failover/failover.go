@@ -621,24 +621,36 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 	case st.InRecovery:
 		return fmt.Errorf("PostgreSQL on %s is still in recovery: it has not been promoted", newPrimary.SSHHost)
 	case st.Timeline < 2:
-		return fmt.Errorf("PostgreSQL on %s was never promoted: it did not take over from the old primary",
-			newPrimary.SSHHost)
+		return fmt.Errorf("PostgreSQL on %s is on timeline 1: it was never promoted and did not take over, "+
+			"or pg_upgrade has reset the timeline since. If it did take over, set up the old primary by hand "+
+			"with pg_basebackup, like a new secondary (docs/testing-guide.md)", newPrimary.SSHHost)
 	}
 
 	// The new primary alone does not settle it: after a second failover, back
 	// to the first site, the site left over in between is promoted as well.
-	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, c.postgresPort(oldPrimarySSH))
+	// Timelines cannot rank the two, because pg_upgrade resets them.
+	port := c.postgresPort(oldPrimarySSH)
+	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, port)
 	switch {
 	case errors.Is(err, pgstate.ErrNotRunning):
+		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH)
+		if err != nil {
+			return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w", err)
+		}
+		if running {
+			return fmt.Errorf("PostgreSQL runs on %s but does not listen on port %d, so nothing was changed: "+
+				"check that postgres.port is the port of the server itself, or, if you are sure that this site is "+
+				"not serving, stop it there with `sudo gitlab-ctl stop` and try again", oldPrimarySSH, port)
+		}
 		return nil
 	case err != nil:
 		return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w "+
 			"(it needs the psql sudoers rule from SECURITY.md; if you are sure that this site is not serving, "+
 			"stop it there with `sudo gitlab-ctl stop` and try again)", err)
-	case !old.InRecovery && old.Timeline >= st.Timeline:
-		return fmt.Errorf("PostgreSQL on %s is writable on timeline %d, and %s is only on timeline %d: "+
-			"%s may be the site that is serving, so nothing was changed. Check which site took over last",
-			oldPrimarySSH, old.Timeline, newPrimary.Name, st.Timeline, oldPrimarySSH)
+	case !old.InRecovery:
+		return fmt.Errorf("PostgreSQL on %s is writable, so it may be the site that is serving, and nothing was "+
+			"changed. Check that your users are on %s, then stop the old primary there with "+
+			"`sudo gitlab-ctl stop` and try again", oldPrimarySSH, newPrimary.Name)
 	}
 	return nil
 }
