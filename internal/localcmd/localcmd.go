@@ -27,6 +27,9 @@ func (realRunner) Run(ctx context.Context, name string, args []string, env []str
 	if len(env) > 0 {
 		cmd.Env = append(cmd.Environ(), env...)
 	}
+	if name == "sudo" {
+		cancelSudo(cmd)
+	}
 	return cmd.CombinedOutput()
 }
 
