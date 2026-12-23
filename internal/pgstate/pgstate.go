@@ -4,6 +4,7 @@ package pgstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -18,6 +19,39 @@ type State struct {
 	// Timeline is only known outside recovery. It is 1 on a cluster that
 	// was never promoted.
 	Timeline uint32
+}
+
+// hotStandbyOffDetail is PostgreSQL's DETAIL line for a standby that
+// accepts no connections because hot_standby is off.
+const hotStandbyOffDetail = "Hot standby mode is disabled"
+
+// ErrHotStandbyOff says why the state of such a standby cannot be read,
+// and how to get there: the restart keeps the data and needs no primary.
+var ErrHotStandbyOff = errors.New("it is a standby with hot_standby off, which rejects all connections: " +
+	"set postgresql['hot_standby'] = \"on\" in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` " +
+	"and `sudo gitlab-ctl restart postgresql`, then try again")
+
+// IsHotStandbyOff reports whether a PostgreSQL message is that rejection.
+func IsHotStandbyOff(message string) bool {
+	return strings.Contains(message, hotStandbyOffDetail)
+}
+
+// diagnose returns why a failed query failed. Output discards stderr, so
+// the same read-only command is run once more to collect it.
+func diagnose(ctx context.Context, runner sshexec.Runner, host, cmd string, failed error) error {
+	out, err := runner.CombinedOutput(ctx, host, cmd)
+	msg := strings.TrimSpace(string(out))
+	switch {
+	case err == nil || msg == "":
+		return failed
+	case IsHotStandbyOff(msg):
+		return fmt.Errorf("%w: %w", failed, ErrHotStandbyOff)
+	}
+	const keep = 500
+	if len(msg) > keep {
+		msg = "..." + msg[len(msg)-keep:]
+	}
+	return fmt.Errorf("%w: %s", failed, msg)
 }
 
 // One column and no commas or wildcards, so the sudoers rule can name the
@@ -39,9 +73,10 @@ func Query(ctx context.Context, runner sshexec.Runner, host string, port int) (S
 	if err := sshexec.CheckHost(host); err != nil {
 		return State{}, err
 	}
-	out, err := runner.Output(ctx, host, command(port))
+	cmd := command(port)
+	out, err := runner.Output(ctx, host, cmd)
 	if err != nil {
-		return State{}, fmt.Errorf("query PostgreSQL state on %s: %w", host, err)
+		return State{}, fmt.Errorf("query PostgreSQL state on %s: %w", host, diagnose(ctx, runner, host, cmd, err))
 	}
 	s := strings.TrimSpace(string(out))
 	if s == "standby" {

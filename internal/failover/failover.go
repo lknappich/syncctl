@@ -447,6 +447,8 @@ func (c *Controller) promotePostgres(ctx context.Context, secondary *config.Site
 func (c *Controller) secondaryState(ctx context.Context, secondary *config.SiteConfig) (pgstate.State, error) {
 	st, err := pgstate.Query(ctx, c.remote, secondary.SSHHost, secondary.Postgres.Port)
 	switch {
+	case errors.Is(err, pgstate.ErrHotStandbyOff):
+		return st, err
 	case err != nil:
 		return st, fmt.Errorf("%w (check that PostgreSQL is running there, `sudo gitlab-ctl start postgresql`, "+
 			"and that the psql sudoers rule from SECURITY.md is installed)", err)

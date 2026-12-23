@@ -10,6 +10,7 @@ import (
 type fakeRunner struct {
 	out  string
 	err  error
+	diag string // what CombinedOutput adds, as ssh's stderr would
 	cmds []string
 }
 
@@ -18,8 +19,9 @@ func (f *fakeRunner) Output(_ context.Context, _, cmd string) ([]byte, error) {
 	return []byte(f.out), f.err
 }
 
-func (f *fakeRunner) CombinedOutput(ctx context.Context, host, cmd string) ([]byte, error) {
-	return f.Output(ctx, host, cmd)
+func (f *fakeRunner) CombinedOutput(_ context.Context, _, cmd string) ([]byte, error) {
+	f.cmds = append(f.cmds, cmd)
+	return []byte(f.out + f.diag), f.err
 }
 
 func TestQuery(t *testing.T) {
@@ -69,5 +71,34 @@ func TestQueryDefaultsPort(t *testing.T) {
 	}
 	if !strings.Contains(f.cmds[0], "-p 5432 ") {
 		t.Fatalf("command %q", f.cmds[0])
+	}
+}
+
+func TestQueryKeepsTheCauseFromStderr(t *testing.T) {
+	f := &fakeRunner{err: errors.New("ssh exited with status 2"), diag: "sudo: a password is required\n"}
+	_, err := Query(context.Background(), f, "s:22", 5432)
+	if err == nil || !strings.Contains(err.Error(), "sudo: a password is required") {
+		t.Fatalf("err = %v, want the remote message", err)
+	}
+	if errors.Is(err, ErrHotStandbyOff) {
+		t.Errorf("err = %v, must not blame hot_standby", err)
+	}
+	if len(f.cmds) != 2 || f.cmds[0] != f.cmds[1] {
+		t.Errorf("commands = %q, want the same sudoers-allowed command twice", f.cmds)
+	}
+}
+
+func TestQueryNamesHotStandbyOff(t *testing.T) {
+	f := &fakeRunner{err: errors.New("ssh exited with status 2"), diag: "psql: error: connection to server on socket " +
+		"\"/var/opt/gitlab/postgresql/.s.PGSQL.5432\" failed: FATAL:  the database system is not accepting connections\n" +
+		"DETAIL:  Hot standby mode is disabled.\n"}
+	_, err := Query(context.Background(), f, "s:22", 5432)
+	if !errors.Is(err, ErrHotStandbyOff) {
+		t.Fatalf("err = %v, want ErrHotStandbyOff", err)
+	}
+	for _, want := range []string{"postgresql['hot_standby'] = \"on\"", "gitlab-ctl reconfigure", "gitlab-ctl restart postgresql"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want it to mention %q", err, want)
+		}
 	}
 }

@@ -47,6 +47,20 @@ sudo gitlab-ctl stop postgresql
 sudo rm -rf /var/opt/gitlab/postgresql/data/*
 ```
 
+The secondary must accept read-only connections while it is a standby:
+`syncctl` reads its replication role before a failover, and refuses the
+failover if it cannot. Set this in `/etc/gitlab/gitlab.rb` on the
+secondary; the
+[public gitlab.rb template](https://gitlab.com/gitlab-org/omnibus-gitlab/-/raw/master/files/gitlab-config-template/gitlab.rb.template)
+lists it as `"off"` by default:
+
+```ruby
+postgresql['hot_standby'] = "on"
+```
+
+Then run `sudo gitlab-ctl reconfigure` and
+`sudo gitlab-ctl restart postgresql`.
+
 ### db_key_base
 
 Find the primary's `db_key_base` and copy it to the secondary:
@@ -284,6 +298,22 @@ ssh -i ~/.ssh/id_git primary.example.com
 ### Consistency sweep shows drift on `ci_builds`
 This is expected if CI jobs ran between sweeps and WAL hasn't caught up.
 Wait for the next sweep — if drift persists, check PG replay lag.
+
+### Failover refuses: standby with `hot_standby` off
+
+The primary is down and the secondary rejects every connection. Do not
+promote by hand and do not re-bootstrap it. Turn the setting on:
+
+1. Set `postgresql['hot_standby'] = "on"` in `/etc/gitlab/gitlab.rb` on
+   the secondary.
+2. Run `sudo gitlab-ctl reconfigure`, then
+   `sudo gitlab-ctl restart postgresql`.
+3. Run `syncctl failover` again.
+
+A restarted standby keeps its data and the WAL it has already received,
+and does not need the primary. If PostgreSQL does not start afterwards,
+its log names a setting (such as `max_connections`) that must be at least
+as high as on the primary; raise it and restart again.
 
 ## Summary of commands
 
