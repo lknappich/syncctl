@@ -9,6 +9,14 @@ import (
 	"strings"
 )
 
+// The accounts Omnibus GitLab's data belongs to by default. They are fixed
+// rather than looked up: the path to look at is under the control of the
+// account that could abuse the answer.
+const (
+	GitUser      = "git"
+	RegistryUser = "registry"
+)
+
 // Identity is the account syncctl runs as, and what its ssh needs to keep
 // working when rsync is started as root.
 type Identity struct {
@@ -33,20 +41,29 @@ type Spec struct {
 	Destination string // [user@]host
 	Source      string // directory on the primary
 	Target      string // local directory
+	Owner       string // local account that does the copying, never root
 	DryRun      bool
 }
 
 // Command returns the program and argv that make Target mirror Source.
 //
-// Unless syncctl is root, the local rsync runs under "sudo -n": only root
-// can write below git-owned directories and give the files their source's
-// owner, which rsync maps by name, so differing uids between hosts do not
-// matter. -n makes a missing sudoers rule fail instead of prompting.
+// The local file access never happens as root. GitLab's data lies below
+// directories that the account owning it can write, so that account could
+// swap in a symlink and have a root receiver delete and write through it.
+// --copy-as (rsync 3.2.0, older versions reject it) makes rsync switch to
+// Owner before it resolves Target, and after it has started the transport.
+//
+// The switch needs root, so unless syncctl is root, rsync runs under
+// "sudo -n", which fails instead of prompting when the rule is missing.
 //
 // The ssh that rsync spawns must not stay root, or it would use root's keys
 // and known_hosts, so setpriv returns it to the invoking account first. sudo
 // has scrubbed the environment by then, hence the explicit variables.
 func (id Identity) Command(s Spec) (string, []string, error) {
+	user, group, _ := strings.Cut(s.Owner, ":")
+	if user == "" || isRoot(user) || isRoot(group) {
+		return "", nil, fmt.Errorf("refusing to copy into %q as %q: the local copy must not run as root", s.Target, s.Owner)
+	}
 	// The receiver deletes whatever the source lacks, so an unset path,
 	// which would become "/", must not get that far.
 	for _, p := range []string{s.Source, s.Target} {
@@ -61,9 +78,10 @@ func (id Identity) Command(s Spec) (string, []string, error) {
 	}
 	args := []string{
 		"-az", "--delete", "--checksum",
-		// Nothing in GitLab's data needs these, and a root receiver must not
-		// create them on the primary's say-so.
+		// Nothing in GitLab's data needs these, so do not create them on the
+		// primary's say-so.
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"--copy-as=" + s.Owner,
 		// -s stops the remote shell from expanding the path, so one
 		// containing spaces or glob characters is taken literally.
 		"-s",
@@ -80,6 +98,8 @@ func (id Identity) Command(s Spec) (string, []string, error) {
 	}
 	return "sudo", append([]string{"-n", "rsync"}, args...), nil
 }
+
+func isRoot(account string) bool { return account == "root" || account == "0" }
 
 func (id Identity) dropPrivileges() string {
 	words := []string{

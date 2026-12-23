@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,6 +237,7 @@ func TestReconcileUnprivilegedRunsLocalRsyncUnderSudo(t *testing.T) {
 		"-n", "rsync",
 		"-az", "--delete", "--checksum",
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"--copy-as=git",
 		"-s",
 		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- ssh -o StrictHostKeyChecking=accept-new",
 		"--rsync-path", "sudo rsync",
@@ -256,5 +258,38 @@ func TestReconcileTransportExecFailureIsNotAMissingPath(t *testing.T) {
 	})
 	if res := r.Reconcile(context.Background()); res.OK {
 		t.Errorf("expected not-OK, got %q", res.Detail)
+	}
+}
+
+type argsRunner struct{ calls [][]string }
+
+func (m *argsRunner) Run(_ context.Context, _ string, args, _ []string) ([]byte, error) {
+	m.calls = append(m.calls, args)
+	return nil, nil
+}
+
+// The registry data belongs to its own account, everything else to git, with
+// syncctl root or not.
+func TestReconcileCopiesAsTheAccountOwningThePath(t *testing.T) {
+	primary := &config.SiteConfig{
+		SSHHost:     "p",
+		ObjectStore: config.ObjectStoreConfig{FSPaths: []string{"/uploads"}},
+		Registry:    &config.RegistryConfig{Mode: "fs", FSPath: "/registry"},
+	}
+	for _, uid := range []int{0, 998} {
+		runner := &argsRunner{}
+		r := New(primary, &config.SiteConfig{}, "", false, sshexec.Config{}).WithRunner(runner)
+		r.self = rsyncpull.Identity{UID: uid}
+		if res := r.Reconcile(context.Background()); !res.OK {
+			t.Fatalf("uid %d: %s", uid, res.Detail)
+		}
+		if len(runner.calls) != 2 {
+			t.Fatalf("uid %d: calls = %q", uid, runner.calls)
+		}
+		for i, want := range []string{"--copy-as=git", "--copy-as=registry"} {
+			if !slices.Contains(runner.calls[i], want) {
+				t.Errorf("uid %d: call %d lacks %s: %q", uid, i, want, runner.calls[i])
+			}
+		}
 	}
 }

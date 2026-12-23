@@ -77,6 +77,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) reconciler.Result {
 		Destination: ep.Destination(),
 		Source:      r.srcPath,
 		Target:      r.dstPath,
+		Owner:       rsyncpull.GitUser,
 		DryRun:      r.dryRun,
 	})
 	if err != nil {

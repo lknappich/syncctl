@@ -227,6 +227,7 @@ func TestReconcileUnprivilegedRunsLocalRsyncUnderSudo(t *testing.T) {
 		"-n", "rsync",
 		"-az", "--delete", "--checksum",
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"--copy-as=git",
 		"-s",
 		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- env HOME=/var/lib/syncctl ssh -o StrictHostKeyChecking=accept-new",
 		"--rsync-path", "sudo rsync",

@@ -39,6 +39,8 @@ type Reconciler struct {
 type PathPair struct {
 	Src string
 	Dst string
+	// Owner is the local account that writes Dst.
+	Owner string
 }
 
 // New creates an FS storage reconciler from the primary/secondary configs.
@@ -53,7 +55,7 @@ func New(primary, secondary *config.SiteConfig, site string, dryRun bool, sshCfg
 	}
 
 	for _, p := range primary.ObjectStore.FSPaths {
-		r.pathPairs = append(r.pathPairs, PathPair{Src: p, Dst: p})
+		r.pathPairs = append(r.pathPairs, PathPair{Src: p, Dst: p, Owner: rsyncpull.GitUser})
 	}
 
 	if primary.Registry != nil && primary.Registry.Mode == "fs" && primary.Registry.FSPath != "" {
@@ -62,8 +64,9 @@ func New(primary, secondary *config.SiteConfig, site string, dryRun bool, sshCfg
 			dst = secondary.Registry.FSPath
 		}
 		r.pathPairs = append(r.pathPairs, PathPair{
-			Src: primary.Registry.FSPath,
-			Dst: dst,
+			Src:   primary.Registry.FSPath,
+			Dst:   dst,
+			Owner: rsyncpull.RegistryUser,
 		})
 	}
 
@@ -153,6 +156,7 @@ func (r *Reconciler) rsyncPath(ctx context.Context, pair PathPair) error {
 		Destination: ep.Destination(),
 		Source:      pair.Src,
 		Target:      pair.Dst,
+		Owner:       pair.Owner,
 		DryRun:      r.dryRun,
 	})
 	if err != nil {

@@ -12,7 +12,7 @@ import (
 const sshCmd = "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/syncctl/known_hosts -p 2222"
 
 func spec() Spec {
-	return Spec{SSHCommand: sshCmd, Destination: "git@primary", Source: "/src", Target: "/dst"}
+	return Spec{SSHCommand: sshCmd, Destination: "git@primary", Source: "/src", Target: "/dst", Owner: "git"}
 }
 
 var unprivileged = Identity{UID: 998, GID: 997, Home: "/var/lib/syncctl"}
@@ -22,6 +22,7 @@ func argv(transport string, extra ...string) []string {
 	args := []string{
 		"-az", "--delete", "--checksum",
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"--copy-as=git",
 		"-s",
 		"-e", transport,
 		"--rsync-path", "sudo rsync",
@@ -134,6 +135,11 @@ func TestTransportSurvivesRsyncSplitting(t *testing.T) {
 		if args[i] == "-e" {
 			args[i+1] = fake + strings.TrimPrefix(args[i+1], "setpriv")
 		}
+		// Only the parsing is under test, and an unprivileged rsync that
+		// fails to switch users could kill the fake before it has written.
+		if strings.HasPrefix(args[i], "--copy-as=") {
+			args[i] = "--stats"
+		}
 	}
 	cmd := exec.CommandContext(t.Context(), rsync, args...) //nolint:gosec // G204: test-controlled argv
 	cmd.Env = append(os.Environ(), "FAKE_OUT="+out)
@@ -151,6 +157,70 @@ func TestTransportSurvivesRsyncSplitting(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(got)), "\n")
 	if len(lines) < len(want) || !reflect.DeepEqual(lines[:len(want)], want) {
 		t.Errorf("transport argv =\n%q\nwant prefix\n%q", lines, want)
+	}
+}
+
+// Root must never do the copying: whoever owns a parent of the target could
+// otherwise swap in a symlink and have root delete and write through it.
+func TestCommandRefusesToCopyAsRoot(t *testing.T) {
+	for _, owner := range []string{"", "root", "root:root", "0", "0:0", "git:root", "git:0"} {
+		s := spec()
+		s.Owner = owner
+		for _, id := range []Identity{unprivileged, {UID: 0}} {
+			if _, args, err := id.Command(s); err == nil {
+				t.Errorf("owner %q accepted for uid %d: %q", owner, id.UID, args)
+			}
+		}
+	}
+}
+
+// --copy-as is only usable here if rsync starts the transport before it
+// switches users: the transport has to drop from root to syncctl, which the
+// target account could not do. A transport that serves the files locally makes
+// the real rsync get that far; an unprivileged run then fails at the switch,
+// after the transport ran and before anything is written.
+func TestRsyncStartsTransportBeforeSwitchingUser(t *testing.T) {
+	rsync, err := exec.LookPath("rsync")
+	if err != nil {
+		t.Skip("rsync not installed")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("needs a user that cannot switch accounts")
+	}
+	dir := t.TempDir()
+	src, dst, ran := filepath.Join(dir, "src"), filepath.Join(dir, "dst"), filepath.Join(dir, "ran")
+	transport := filepath.Join(dir, "transport")
+	script := "#!/bin/sh\n: > \"$TRANSPORT_RAN\"\nwhile [ \"$1\" != rsync ]; do shift; done\nexec \"$@\"\n"
+	if err := os.WriteFile(transport, []byte(script), 0o700); err != nil { //nolint:gosec // G306: the fake must be executable
+		t.Fatal(err)
+	}
+	for _, d := range []string{src, dst} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "f"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := Spec{SSHCommand: transport, Destination: "h", Source: src, Target: dst, Owner: "nobody"}
+	_, args := build(t, Identity{UID: 0}, s)
+	for i := range args {
+		if args[i] == "--rsync-path" {
+			args[i+1] = "rsync" // no sudo from a test
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), rsync, args...) //nolint:gosec // G204: test-controlled argv
+	cmd.Env = append(os.Environ(), "TRANSPORT_RAN="+ran)
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "failed: Operation not permitted") {
+		t.Fatalf("want the user switch to fail, got %v:\n%s", err, out)
+	}
+	if _, err := os.Stat(ran); err != nil {
+		t.Errorf("transport did not run before the user switch: %v", err)
+	}
+	if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+		t.Errorf("target written despite the failed switch: %v %v", entries, err)
 	}
 }
 
