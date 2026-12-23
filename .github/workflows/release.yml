@@ -45,10 +45,21 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         with:
           driver: docker-container
+      # Pinned by version and tarball digest: this job holds contents: write
+      # and id-token: write, so it must not run an installer fetched from a
+      # moving branch.
       - name: Install syft
+        working-directory: ${{ runner.temp }}
+        env:
+          SYFT_VERSION: 1.57.2
+          SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
         run: |
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
-            | sh -s -- -b /usr/local/bin v1.48.0
+          set -euo pipefail
+          tarball="syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/${tarball}"
+          echo "${SYFT_SHA256}  ${tarball}" | sha256sum --check --strict
+          sudo tar -xzf "${tarball}" -C /usr/local/bin syft
+          syft version
       - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser

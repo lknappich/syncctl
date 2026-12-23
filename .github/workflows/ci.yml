@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A quiet repository gets no pushes, so new advisories against its
+  # dependencies would otherwise go unnoticed.
+  schedule:
+    - cron: "23 4 * * 1"
 
 permissions:
   contents: read
