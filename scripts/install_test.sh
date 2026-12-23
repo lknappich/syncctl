@@ -16,7 +16,7 @@ nok() { fail=$((fail + 1)); printf 'FAIL %s\n' "$1"; }
 expect_success() { local name=$1; shift; if ("$@") >"$work/out" 2>&1; then ok "$name"; else nok "$name"; sed 's/^/     /' "$work/out"; fi; }
 expect_failure() { local name=$1; shift; if ("$@") >"$work/out" 2>&1; then nok "$name (unexpectedly succeeded)"; else ok "$name"; fi; }
 
-# shellcheck source=install.sh
+# shellcheck source=scripts/install.sh
 source "$repo/scripts/install.sh"
 
 make_archive() {
@@ -47,6 +47,8 @@ make_archive "$work/without-unit.tar.gz" no
 mkdir -p "$work/release/v9.9.9"
 cp "$work/with-unit.tar.gz" "$work/release/v9.9.9/syncctl_9.9.9_linux_$(goarch).tar.gz"
 (cd "$work/release/v9.9.9" && sha256sum ./*.tar.gz | sed 's#  \./#  #' >syncctl_9.9.9_checksums.txt)
+# fetch_release calls these stubs instead of the real commands.
+# shellcheck disable=SC2329
 curl() {
 	local out="" url=""
 	while (($#)); do
@@ -56,8 +58,9 @@ curl() {
 		*) url=$1; shift ;;
 		esac
 	done
-	cp "$work/release/${url#https://github.com/$REPO/releases/download/}" "$out"
+	cp "$work/release/${url#https://github.com/"$REPO"/releases/download/}" "$out"
 }
+# shellcheck disable=SC2329
 gh() { return 1; }
 expect_success "fetch_release downloads and verifies" fetch_release v9.9.9 "$work/fetched"
 expect_success "fetched archive is where the caller looks" test -f "$work/fetched/$(archive_name v9.9.9)"
