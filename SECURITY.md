@@ -114,13 +114,17 @@ whether `syncctl` runs as root or not:
 
 | Part | Account |
 |---|---|
-| `rsync` startup, until the transport is started | root |
+| `rsync` startup, including the start of the transport and the protocol handshake with the primary | root |
 | `ssh` to the primary | the invoking user (`setpriv`, no sudoers rule needed), with its keys and `known_hosts` |
 | Creating, writing and deleting local files, including resolving the destination path | `git` for repositories and `fs_paths`, `registry` for the registry path (`--copy-as`) |
 | `rsync` on the primary (`sudo rsync`) | root, reading only |
 
+If `syncctl` itself runs as `git`, it writes the `git` paths directly and
+needs the `rsync` rule only for the registry path.
+
 The account names are fixed to the Omnibus defaults and are never derived
-from the file system. A directory that account cannot write is reported as
+from the file system. Copied files belong to that account, whoever owns them
+on the primary, so list only data owned by `git` in `fs_paths`. A directory that account cannot write is reported as
 drift. `--copy-as` needs `rsync` 3.2.0 or later on the secondary; older
 versions reject the option and copy nothing.
 

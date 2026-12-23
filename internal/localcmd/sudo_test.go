@@ -5,8 +5,10 @@ package localcmd
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -51,5 +53,47 @@ while kill -0 $! 2>/dev/null; do wait $!; done
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after cancel")
+	}
+}
+
+// Some sudo versions give up the caller's real uid. Until sudo has started
+// the command as another account, no process in the group may be signalled.
+func TestCancelIsRepeatedWhileNotPermitted(t *testing.T) {
+	refusals := 3
+	kill = func(pid int, sig syscall.Signal) error {
+		if refusals--; refusals >= 0 {
+			return syscall.EPERM
+		}
+		return syscall.Kill(pid, sig)
+	}
+	t.Cleanup(func() { kill = syscall.Kill })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "20")
+	cancelSudo(cmd)
+	start := time.Now()
+	if err := cmd.Run(); err == nil || time.Since(start) > 5*time.Second {
+		t.Fatalf("err = %v after %s, want the command ended by the repeated signal", err, time.Since(start))
+	}
+}
+
+func TestCancelGivesUpOnceTheCommandHasEnded(t *testing.T) {
+	kill = func(int, syscall.Signal) error { return syscall.EPERM }
+	t.Cleanup(func() { kill = syscall.Kill })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "0.5")
+	cancelSudo(cmd)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("err = %v, want the command's own success", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after the command had ended")
 	}
 }

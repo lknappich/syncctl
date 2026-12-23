@@ -298,7 +298,11 @@ The `db_key_base` on the secondary doesn't match the primary. SSH to the
 secondary, edit `/etc/gitlab/gitlab.rb`, copy the value from the primary,
 and run `sudo gitlab-ctl reconfigure`.
 
-### rsync fails with "permission denied"
+### rsync fails with "permission denied" or "sudo: a password is required"
+On the secondary, the local rsync writes as `git` or `registry`. Unless
+`syncctl` runs as root, that takes the `/usr/bin/rsync` sudo rule from
+[SECURITY.md](../SECURITY.md), rsync 3.2.0 or later, and `setpriv`.
+
 The SSH user on the primary needs read access to
 `/var/opt/gitlab/git-data/repositories`. Typically run as the `git` user:
 ```sh

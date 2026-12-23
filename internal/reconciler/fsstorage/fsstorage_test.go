@@ -1,6 +1,7 @@
 package fsstorage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -8,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 
 	"github.com/lknappich/syncctl/internal/config"
 	"github.com/lknappich/syncctl/internal/rsyncpull"
@@ -105,6 +109,22 @@ func TestReconcilePartialFailure(t *testing.T) {
 	}
 	if res.Remaining != 2 {
 		t.Errorf("Remaining = %d, want 2", res.Remaining)
+	}
+}
+
+// "1 failed" alone does not tell a missing sudo rule from a full disk.
+func TestReconcileLogsWhyAPathFailed(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Logger
+	log.Logger = zerolog.New(&buf)
+	t.Cleanup(func() { log.Logger = old })
+
+	primary := &config.SiteConfig{SSHHost: "p:22", ObjectStore: config.ObjectStoreConfig{FSPaths: []string{"/uploads"}}}
+	r := New(primary, &config.SiteConfig{}, "", false, sshexec.Default)
+	r = r.WithRunner(&fsMockRunner{err: errors.New("exit status 1"), out: []byte("sudo: a password is required")})
+	r.Reconcile(context.Background())
+	if !strings.Contains(buf.String(), "sudo: a password is required") || !strings.Contains(buf.String(), "/uploads") {
+		t.Fatalf("log = %q, want the path and the cause", buf.String())
 	}
 }
 
