@@ -592,6 +592,12 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 			orphanedPassfile = err != nil
 			return err
 		}},
+		// The backup includes the new primary's own settings from its time as
+		// a standby. Its slot was on the old primary and is gone.
+		{"forget the replication slot of the new primary", func(ctx context.Context) error {
+			return c.sshSecondary(ctx, oldPrimarySSH,
+				"sudo -u gitlab-psql sed -i '/^primary_slot_name/d' "+shellquote.Quote(remotePGData+"/postgresql.auto.conf"))
+		}},
 		{"start gitlab on old primary as secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, oldPrimarySSH, "sudo gitlab-ctl start")
 		}},
