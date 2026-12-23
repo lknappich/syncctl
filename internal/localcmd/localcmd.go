@@ -5,6 +5,7 @@ package localcmd
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 )
 
@@ -24,6 +25,7 @@ func (realRunner) Run(ctx context.Context, name string, args []string, env []str
 	// shell, so no quoting or metacharacter handling applies. Values that
 	// end up in a *remote* shell go through internal/shellquote instead.
 	cmd := exec.CommandContext(ctx, name, args...)
+	bound(cmd)
 	if len(env) > 0 {
 		cmd.Env = append(cmd.Environ(), env...)
 	}
@@ -36,5 +38,11 @@ func RunWith(ctx context.Context, r Runner, name string, args, env []string) ([]
 	if r == nil {
 		r = Default
 	}
-	return r.Run(ctx, name, args, env)
+	out, err := r.Run(ctx, name, args, env)
+	// exec only reports ErrWaitDelay for a successful exit: a child that
+	// outlives the command is not a failure of the command.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	return out, err
 }

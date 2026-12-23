@@ -14,7 +14,36 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// A hanging peer must not stall a failover or a sweep for ever. The
+// keepalive is answered by sshd itself, so a long rsync that is silent
+// for minutes is not affected. BatchMode is deliberately not set: manual
+// runs may have to ask for a key passphrase.
+// ConnectTimeout overrides the user's ssh config, so it leaves room for a
+// slow ProxyJump and for typing its passphrase.
+const ConnectTimeout = 30 * time.Second
+
+const (
+	serverAliveIntervalSeconds = "15"
+	serverAliveCountMax        = "4"
+)
+
+// waitDelay bounds how long a killed or finished command is waited for
+// while a child of it, such as the `ssh -W` of a ProxyJump, still holds
+// the output pipe.
+const waitDelay = 5 * time.Second
+
+// ignoreLingeringChild accepts the result of a command that exited
+// successfully while a child, such as a ControlPersist master, kept its
+// output open. exec only reports ErrWaitDelay for a successful exit.
+func ignoreLingeringChild(err error) error {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil
+	}
+	return err
+}
 
 // Runner is the minimal interface for executing a remote command over
 // SSH. Both *Config and any test mock satisfy it. Functions that need
@@ -199,6 +228,11 @@ func (c Config) ExtraArgs() []string {
 	if c.KnownHostsFile != "" {
 		args = append(args, "-o", "UserKnownHostsFile="+c.KnownHostsFile)
 	}
+	args = append(args,
+		"-o", fmt.Sprintf("ConnectTimeout=%d", int(ConnectTimeout/time.Second)),
+		"-o", "ServerAliveInterval="+serverAliveIntervalSeconds,
+		"-o", "ServerAliveCountMax="+serverAliveCountMax,
+	)
 	return args
 }
 
@@ -223,7 +257,9 @@ func (c Config) Command(ctx context.Context, host, remoteCmd string) (*exec.Cmd,
 	// #nosec G204 -- argv vector, not a shell string. remoteCmd is parsed
 	// by the *remote* shell; its interpolated values are quoted by
 	// internal/shellquote at the call sites that build it.
-	return exec.CommandContext(ctx, "ssh", args...), nil
+	cmd := exec.CommandContext(ctx, "ssh", args...)
+	cmd.WaitDelay = waitDelay
+	return cmd, nil
 }
 
 // CombinedOutput runs the SSH command and returns combined output.
@@ -232,7 +268,8 @@ func (c Config) CombinedOutput(ctx context.Context, host, remoteCmd string) ([]b
 	if err != nil {
 		return nil, err
 	}
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	return out, ignoreLingeringChild(err)
 }
 
 // Output runs the SSH command and returns stdout only. stderr is
@@ -245,7 +282,7 @@ func (c Config) Output(ctx context.Context, host, remoteCmd string) ([]byte, err
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
-	if err := cmd.Run(); err != nil {
+	if err := ignoreLingeringChild(cmd.Run()); err != nil {
 		out := stdout.Bytes()
 		clear(out)
 		var ee *exec.ExitError
@@ -267,7 +304,8 @@ func (c Config) CombinedOutputStdin(ctx context.Context, host, remoteCmd string,
 		return nil, err
 	}
 	cmd.Stdin = stdin
-	return cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	return out, ignoreLingeringChild(err)
 }
 
 // SSHString builds the ssh command string for use in rsync's -e flag and

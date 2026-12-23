@@ -4,8 +4,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -21,6 +23,7 @@ import (
 	"github.com/lknappich/syncctl/internal/logging"
 	"github.com/lknappich/syncctl/internal/metrics"
 	"github.com/lknappich/syncctl/internal/pgsetup"
+	"github.com/lknappich/syncctl/internal/pgstate"
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/reconciler"
 	"github.com/lknappich/syncctl/internal/reconciler/apivalidator"
@@ -33,6 +36,7 @@ import (
 	"github.com/lknappich/syncctl/internal/reconciler/registry"
 	"github.com/lknappich/syncctl/internal/runbook"
 	"github.com/lknappich/syncctl/internal/sla"
+	"github.com/lknappich/syncctl/internal/sshexec"
 	"github.com/lknappich/syncctl/internal/version"
 	"github.com/lknappich/syncctl/internal/webhook"
 )
@@ -190,10 +194,8 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			defer cleanup()
 
 			if cfg.Sync.ReadOnlySecondary {
-				for _, s := range cfg.Secondaries {
-					if err := readonly.Enable(ctx, s.SSHHost, g.dryRun); err != nil {
-						return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
-					}
+				if err := enableReadOnly(ctx, cfg, g.dryRun, cfg.SSHExecConfig()); err != nil {
+					return err
 				}
 			}
 
@@ -216,7 +218,7 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 
 			// Failover controller (optional).
 			if cfg.Sync.FailoverEnabled && cfg.Failover != nil {
-				fc := failover.New(cfg, g.dryRun)
+				fc := newFailoverController(cfg, g)
 				go func() { fc.Run(ctx); errCh <- nil }()
 			}
 
@@ -233,6 +235,30 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			}
 		},
 	}
+}
+
+// enableReadOnly applies read-only mode to every secondary that is not
+// already promoted: after a failover the config still lists the new primary
+// as a secondary until the operator swaps the roles.
+func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner sshexec.Runner) error {
+	for _, s := range cfg.Secondaries {
+		if !dryRun {
+			st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
+			switch {
+			case err != nil:
+				log.Warn().Err(err).Str("secondary", s.Name).
+					Msg("cannot tell whether this site was promoted; applying read-only mode as configured")
+			case !st.InRecovery && st.Timeline > 1:
+				log.Warn().Str("secondary", s.Name).
+					Msg("PostgreSQL here has been promoted; not applying read-only mode. Update the config to the new roles")
+				continue
+			}
+		}
+		if err := readonly.EnableWithConfig(ctx, s.SSHHost, dryRun, runner); err != nil {
+			return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
+		}
+	}
+	return nil
 }
 
 // buildReconcilers constructs all enabled reconcilers and returns a
@@ -512,20 +538,29 @@ func newDBKeyCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Second)
-			defer cancel()
-			for _, s := range cfg.Secondaries {
-				fmt.Printf("checking %s ... ", s.Name)
-				if err := dbkey.Check(ctx, cfg.Primary.SSHHost, s.SSHHost); err != nil {
-					fmt.Printf("MISMATCH: %v\n", err)
-				} else {
-					fmt.Println("OK")
-				}
-			}
+			checkDBKeys(sigCtx, os.Stdout, cfg, sshexec.Default)
 			return nil
 		},
 	}
 	return cmd
+}
+
+// dbkeyTimeout is per secondary, so that a hung one does not use up the
+// time of those after it.
+var dbkeyTimeout = time.Minute
+
+func checkDBKeys(ctx context.Context, w io.Writer, cfg *config.Config, runner sshexec.Runner) {
+	for _, s := range cfg.Secondaries {
+		_, _ = fmt.Fprintf(w, "checking %s ... ", s.Name)
+		siteCtx, cancel := context.WithTimeout(ctx, dbkeyTimeout)
+		err := dbkey.CheckWithRunner(siteCtx, cfg.Primary.SSHHost, s.SSHHost, runner)
+		cancel()
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "MISMATCH: %v\n", err)
+		} else {
+			_, _ = fmt.Fprintln(w, "OK")
+		}
+	}
 }
 
 // --- failover subcommand ---
@@ -534,6 +569,7 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	var secondaryName string
 	var confirm bool
 	var force bool
+	var resume bool
 	cmd := &cobra.Command{
 		Use:           "failover",
 		Short:         "Promote a secondary to primary (human-gated)",
@@ -556,8 +592,9 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 10*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetForce(force)
+			fc.SetResume(resume)
 			return fc.Promote(ctx, target)
 		},
 	}
@@ -566,7 +603,20 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&confirm, "yes", false, "confirm failover (required without --dry-run)")
 	cmd.Flags().BoolVar(&force, "force", false,
 		"promote even if the primary still answers health checks (risks split-brain)")
+	cmd.Flags().BoolVar(&resume, "resume", false,
+		"finish a failover that stopped after promotion: accept a secondary that is already writable")
 	return cmd
+}
+
+func newFailoverController(cfg *config.Config, g *globalFlags) *failover.Controller {
+	fc := failover.New(cfg, g.dryRun)
+	// Absolute, because the printed command may be run from elsewhere.
+	path, err := filepath.Abs(g.configPath)
+	if err != nil {
+		path = g.configPath
+	}
+	fc.SetConfigPath(path)
+	return fc
 }
 
 // failoverTarget refuses to fall back to Secondaries[0] when several are
@@ -621,7 +671,7 @@ func newAdoptCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetWipePGData(wipePGData)
 			return fc.AdoptAsSecondary(ctx, oldPrimarySSH, newPrimaryName)
 		},
@@ -695,6 +745,10 @@ func findSecondary(cfg *config.Config, name string) (*config.SiteConfig, error) 
 
 // --- doctor subcommand ---
 
+// doctorTimeout covers a hung primary: each SSH check of it waits for the
+// connect timeout, more of them with every secondary.
+const doctorTimeout = 10 * time.Minute
+
 func newDoctorCmd(g *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "doctor",
@@ -709,7 +763,7 @@ func newDoctorCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 2*time.Minute)
+			ctx, cancel := context.WithTimeout(sigCtx, doctorTimeout)
 			defer cancel()
 			result := doctor.Run(ctx, cfg)
 			result.Print()
