@@ -92,7 +92,8 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 		if err != nil {
 			t.Fatalf("sync: %v", err)
 		}
-		if !strings.Contains(out, "[DRIFT] git_rsync: not writing to this site: its PostgreSQL is not in recovery") {
+		if !strings.Contains(out,
+			"[DRIFT] git_rsync: not writing to this site: PostgreSQL of secondary "+secondary+" is not in recovery") {
 			t.Fatalf("git_rsync must refuse to write to the promoted site:\n%s", out)
 		}
 	})

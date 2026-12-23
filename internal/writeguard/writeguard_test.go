@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func TestRefusesToWrite(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &site{}
 			w := &writer{name: "refused_" + name}
-			rec := Wrap(w, NewGate(), s.state)
+			rec := Wrap(w, NewGate(), only(s))
 
 			if res := rec.Reconcile(context.Background()); !res.OK || w.writes.Load() != 1 {
 				t.Fatalf("standby: %+v, writes %d", res, w.writes.Load())
@@ -115,7 +116,7 @@ func TestRefusesToWrite(t *testing.T) {
 func TestFetchProjectIsGuarded(t *testing.T) {
 	s := &site{}
 	f := &fetcher{writer{name: "fetch"}}
-	guarded, ok := Wrap(f, NewGate(), s.state).(ProjectFetcher)
+	guarded, ok := Wrap(f, NewGate(), only(s)).(ProjectFetcher)
 	if !ok {
 		t.Fatal("the wrapper lost FetchProject")
 	}
@@ -126,7 +127,7 @@ func TestFetchProjectIsGuarded(t *testing.T) {
 	if err := guarded.FetchProject(context.Background(), "a/b"); !errors.Is(err, ErrRefused) || f.writes.Load() != 1 {
 		t.Fatalf("promoted: %v, writes %d", err, f.writes.Load())
 	}
-	if _, ok := Wrap(&writer{}, NewGate(), s.state).(ProjectFetcher); ok {
+	if _, ok := Wrap(&writer{}, NewGate(), only(s)).(ProjectFetcher); ok {
 		t.Error("a reconciler without FetchProject must not gain it")
 	}
 }
@@ -159,7 +160,7 @@ func TestStopsARunningWriteWhenTheSiteIsPromoted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := &site{}
 			w := &writer{name: "running_" + name, started: make(chan struct{})}
-			rec := wrap(w, NewGate(), s.state, time.Millisecond)
+			rec := wrap(w, NewGate(), only(s), time.Millisecond)
 			done := startWrite(rec, w)
 			breakIt(s)
 			if res := await(t, done); res.OK {
@@ -173,7 +174,7 @@ func TestGateStopsRunningWritesAndRefusesNewOnes(t *testing.T) {
 	s := &site{}
 	gate := NewGate()
 	w := &writer{name: "gated", started: make(chan struct{})}
-	rec := Wrap(w, gate, s.state)
+	rec := Wrap(w, gate, only(s))
 	done := startWrite(rec, w)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -202,7 +203,7 @@ func TestGateStopsRunningWritesAndRefusesNewOnes(t *testing.T) {
 func TestGateCloseReportsAWriteThatDoesNotStop(t *testing.T) {
 	gate := NewGate()
 	w := &writer{name: "stubborn", started: make(chan struct{}), stubborn: make(chan struct{})}
-	done := startWrite(Wrap(w, gate, (&site{}).state), w)
+	done := startWrite(Wrap(w, gate, only(&site{})), w)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
@@ -211,4 +212,78 @@ func TestGateCloseReportsAWriteThatDoesNotStop(t *testing.T) {
 	}
 	close(w.stubborn)
 	await(t, done)
+}
+
+func only(s *site) []Replica { return []Replica{{Name: "s", State: s.state}} }
+
+func two(s1, s2 *site) []Replica {
+	return []Replica{{Name: "s1", State: s1.state}, {Name: "s2", State: s2.state}}
+}
+
+// The write of s2's entry goes to the same disk as s1's.
+func TestAnyReplicaStopsTheWritesOfAll(t *testing.T) {
+	for name, breakIt := range map[string]func(*site){
+		"promoted":    func(s *site) { s.promoted.Store(true) },
+		"unreachable": func(s *site) { s.unreachable.Store(true) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s1, s2 := &site{}, &site{}
+			w := &writer{name: "other_" + name, started: make(chan struct{})}
+			rec := wrap(w, NewGate(), two(s1, s2), time.Millisecond)
+			done := startWrite(rec, w)
+			breakIt(s1)
+			if res := await(t, done); res.OK || !strings.Contains(res.Detail, "secondary s1") {
+				t.Errorf("running write: %+v", res)
+			}
+			w.started = nil
+			res := rec.Reconcile(context.Background())
+			if w.writes.Load() != 1 || res.OK || !strings.Contains(res.Detail, "secondary s1") {
+				t.Errorf("next sweep: writes %d, %+v", w.writes.Load(), res)
+			}
+		})
+	}
+}
+
+// meet answers only once both replicas are being asked.
+func meet(mine, other chan struct{}) State {
+	var once sync.Once
+	return func(ctx context.Context) (bool, error) {
+		once.Do(func() { close(mine) })
+		select {
+		case <-other:
+			return true, nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+}
+
+func TestReplicasAreAskedConcurrently(t *testing.T) {
+	a, b := make(chan struct{}), make(chan struct{})
+	rec := Wrap(&writer{name: "concurrent"}, NewGate(),
+		[]Replica{{Name: "s1", State: meet(a, b)}, {Name: "s2", State: meet(b, a)}})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if res := rec.Reconcile(ctx); !res.OK {
+		t.Errorf("%+v", res)
+	}
+}
+
+// A replica that never answers must not hide that another was promoted.
+func TestPromotionIsNoticedWhileAnotherReplicaHangs(t *testing.T) {
+	s1 := &site{}
+	var hang atomic.Bool
+	replicas := []Replica{{Name: "s1", State: s1.state}, {Name: "s2", State: func(ctx context.Context) (bool, error) {
+		if hang.Load() {
+			<-ctx.Done()
+		}
+		return true, ctx.Err()
+	}}}
+	w := &writer{name: "hang", started: make(chan struct{})}
+	done := startWrite(wrap(w, NewGate(), replicas, time.Millisecond), w)
+	hang.Store(true)
+	s1.promoted.Store(true)
+	if res := await(t, done); !strings.Contains(res.Detail, "secondary s1") {
+		t.Errorf("%+v", res)
+	}
 }
