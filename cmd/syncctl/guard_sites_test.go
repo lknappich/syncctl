@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
 
 	"github.com/lknappich/syncctl/internal/config"
 	pgreconciler "github.com/lknappich/syncctl/internal/reconciler/postgres"
@@ -97,3 +99,52 @@ func TestNoWriteWhileAnySecondaryIsNotAStandby(t *testing.T) {
 	}
 }
 
+// rejectingStandby answers every connection as PostgreSQL does with
+// hot_standby off.
+func rejectingStandby(t *testing.T, detail string) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				backend := pgproto3.NewBackend(conn, conn)
+				if _, err := backend.ReceiveStartupMessage(); err != nil {
+					return
+				}
+				backend.Send(&pgproto3.ErrorResponse{Severity: "FATAL", Code: "57P03",
+					Message: "the database system is not accepting connections", Detail: detail})
+				_ = backend.Flush()
+			}()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// Only a server in recovery rejects connections for hot_standby being off.
+func TestStandbyWithHotStandbyOffCountsAsStandby(t *testing.T) {
+	for detail, standby := range map[string]bool{
+		"Hot standby mode is disabled.":                       true,
+		"Consistent recovery state has not been yet reached.": false,
+	} {
+		cfg := replicaConfig("rsync", rejectingStandby(t, detail))
+		cfg.Primary.Postgres = cfg.Secondaries[0].Postgres
+		pgRec, err := pgreconciler.New(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pgRec.Close()
+		inRecovery, err := standbyState(pgRec, "s1")(t.Context())
+		if got := err == nil && inRecovery; got != standby {
+			t.Errorf("%q: inRecovery=%t err=%v, want standby=%t", detail, inRecovery, err, standby)
+		}
+	}
+}

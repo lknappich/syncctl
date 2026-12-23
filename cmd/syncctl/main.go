@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
@@ -419,6 +420,12 @@ func standbyState(pgRec *pgreconciler.Reconciler, secondary string) writeguard.S
 		}
 		var inRecovery bool
 		err := q.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&inRecovery)
+		// Only a server in recovery rejects connections for hot_standby
+		// being off. The reason is in DETAIL, which Error() leaves out.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgstate.IsHotStandbyOff(pgErr.Detail) {
+			return true, nil
+		}
 		return inRecovery, err
 	}
 }
