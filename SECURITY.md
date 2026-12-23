@@ -33,6 +33,8 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo gitlab-ctl stop/start` | secondary/old-primary | Start GitLab after promotion; stop/start the old primary during role-swap |
 | `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery (`failover`, and `serve` with `read_only_secondary`) |
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
+| `sudo ls -A`, `sudo -u gitlab-psql tee`, `sudo rm -f` | old-primary | Role-swap: check that the data directory is empty, stage the replication password over stdin, remove it again |
+| `sudo rm -rf`, `sudo -u gitlab-psql mkdir -p` | old-primary | Empty the PostgreSQL data directory (`adopt-as-secondary --wipe-pgdata` only) |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
@@ -41,10 +43,24 @@ The following table enumerates every `sudo` command the tool runs:
 ### Recommended sudoers configuration
 
 Configure a locked-down sudoers allowlist on each host rather than
-granting blanket `NOPASSWD: ALL`. The `psql` rule must name its exact
-arguments, with `-p` matching the secondary's `postgres.port`: a wildcard
-would give the `syncctl` account superuser SQL access. Example for the
-secondary:
+granting blanket `NOPASSWD: ALL`. Every rule names its exact arguments: a
+wildcard would, depending on the command, give the `syncctl` account
+superuser SQL access or root. Replace the `<...>` placeholders with the
+values from your config, and set `-p` in the `psql` rule to the
+secondary's `postgres.port`.
+
+Any site can become the standby, so install the rules on every site. The
+`adopt-as-secondary` rules are only needed for a role-swap. The
+`--wipe-pgdata` rules let the account delete the PostgreSQL data directory
+at any time; add them for the role-swap and remove them afterwards. A `:`,
+`,` or `=` in a placeholder value, as in an IPv6 address, has to be written
+with a leading `\`.
+
+`rsync` cannot be given a safe rule: the command line it runs on the remote
+side varies, and a rule that fits it, `/usr/bin/rsync *`, lets the account
+write any file as root. Add one only if you accept that.
+
+Example:
 
 ```
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
@@ -53,8 +69,19 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop puma
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
+syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote -W -D /var/opt/gitlab/postgresql/data
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c gitlab_rails\\\\\['db_key_base'\\\\\] /etc/gitlab/gitlab.rb
+# adopt-as-secondary, on the old primary
+syncctl ALL=(root) NOPASSWD: /usr/bin/ls -A /var/opt/gitlab/postgresql/data
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/tee /var/opt/gitlab/postgresql/.syncctl-pgpass
+Defaults!/opt/gitlab/embedded/bin/pg_basebackup env_keep += "PGPASSFILE"
+syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup -h <new-primary-host> -p <new-primary-port> -U <replication-user> -D /var/opt/gitlab/postgresql/data -X stream -c fast -R -P
+syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncctl-pgpass
+# adopt-as-secondary --wipe-pgdata only
+syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -p /var/opt/gitlab/postgresql/data
 syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 ```
 

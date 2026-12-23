@@ -718,6 +718,8 @@ const (
 	// #nosec G101 -- a path on the remote host, not a credential. The
 	// password is written to this file over stdin at run time.
 	remotePassfile = "/var/opt/gitlab/postgresql/.syncctl-pgpass"
+	// #nosec G101 -- the password arrives on stdin.
+	stagePassfileCmd = "umask 077 && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
 )
 
 // checkRemotePGDataEmpty refuses to re-base onto a populated data
@@ -758,9 +760,7 @@ func (c *Controller) writeRemotePassfile(ctx context.Context, sshHost string, pg
 	// host:port:database:user:password — * matches any database.
 	line := fmt.Sprintf("%s:%d:*:%s:%s\n",
 		pg.Host, pg.Port, pg.ReplicationUser, pg.ReplicationPassword)
-	cmd := fmt.Sprintf("umask 077 && sudo -u gitlab-psql tee %s >/dev/null",
-		shellquote.Quote(remotePassfile))
-	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, cmd, strings.NewReader(line))
+	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, stagePassfileCmd, strings.NewReader(line))
 	if err != nil {
 		return fmt.Errorf("stage passfile on %s: %w: %s", sshHost, err, string(out))
 	}
