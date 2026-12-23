@@ -57,7 +57,7 @@ func TestSSHString(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if s != "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/known_hosts" {
+	if s != "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/known_hosts -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4" {
 		t.Errorf("got %q", s)
 	}
 }
@@ -67,7 +67,7 @@ func TestSSHStringCarriesPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if s != "ssh -o StrictHostKeyChecking=accept-new -p 2222" {
+	if s != "ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -p 2222" {
 		t.Errorf("got %q", s)
 	}
 }
