@@ -250,8 +250,8 @@ var (
 	statePause = 5 * time.Second
 )
 
-// enableReadOnly applies read-only mode to every secondary that is known not
-// to be promoted: after a failover the config still lists the new primary as
+// enableReadOnly applies read-only mode to every secondary that is known to
+// be a standby: after a failover the config still lists the new primary as
 // a secondary until the operator swaps the roles. A site whose role stays
 // unknown is left alone, because stopping Sidekiq on a live primary is worse
 // than leaving it running on a standby, whose database rejects writes.
@@ -265,9 +265,10 @@ func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner
 					Msg("cannot tell whether this site was promoted; not stopping Sidekiq there. " +
 						"If it is a standby, restart `serve` once its state can be read")
 				continue
-			case !st.InRecovery && st.Timeline > 1:
+			case !st.InRecovery:
 				log.Warn().Str("secondary", s.Name).
-					Msg("PostgreSQL here has been promoted; not applying read-only mode. Update the config to the new roles")
+					Msg("PostgreSQL here is not a standby; not applying read-only mode. " +
+						"If it was promoted, update the config to the new roles")
 				continue
 			}
 		}

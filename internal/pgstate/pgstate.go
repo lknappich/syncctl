@@ -17,7 +17,7 @@ import (
 type State struct {
 	InRecovery bool
 	// Timeline is only known outside recovery. It is 1 on a cluster that
-	// was never promoted.
+	// was never promoted, but also after pg_upgrade, which resets it.
 	Timeline uint32
 }
 
@@ -29,8 +29,8 @@ const hotStandbyOffDetail = "Hot standby mode is disabled"
 // ErrHotStandbyOff says why the state of such a server cannot be read,
 // and how to get there: the restart keeps the data and needs no primary.
 var ErrHotStandbyOff = errors.New("it is in recovery with hot_standby off and rejects all connections, " +
-	"so it may be a standby or a primary recovering from a crash: set postgresql['hot_standby'] = \"on\" in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` " +
-	"and `sudo gitlab-ctl restart postgresql`, then try again")
+	"so it may be a standby or a primary recovering from a crash: set postgresql['hot_standby'] = \"on\" " +
+	"in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` and `sudo gitlab-ctl restart postgresql`, then try again")
 
 // IsHotStandbyOff reports whether a PostgreSQL message is that rejection.
 func IsHotStandbyOff(message string) bool {
