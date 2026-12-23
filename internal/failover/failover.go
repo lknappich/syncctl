@@ -546,6 +546,15 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 		Bool("dry_run", c.dryRun).
 		Msg("starting role-swap: adopting old primary as secondary")
 
+	// Checked before the steps: a refused run must not send the old primary
+	// even the deferred passfile cleanup.
+	const precondition = "verify new primary is promoted"
+	if c.dryRun {
+		_, _ = fmt.Fprintf(c.out, "[dry-run] step: %s\n", precondition)
+	} else if err := c.verifyAdoptTarget(ctx, oldPrimarySSH, newPrimary); err != nil {
+		return fmt.Errorf("role-swap step %q: %w", precondition, err)
+	}
+
 	defer func() {
 		if err := c.removeRemotePassfile(context.WithoutCancel(ctx), oldPrimarySSH); err != nil {
 			log.Warn().Err(err).Msg("failed to remove the staged replication passfile; remove " + remotePassfile + " manually")
@@ -595,6 +604,80 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 
 	log.Info().Msg("role-swap complete — old primary is now a secondary")
 	return nil
+}
+
+// verifyAdoptTarget refuses unless newPrimary provably took over: adopting
+// stops the old primary and may wipe its data, which otherwise is the only
+// good copy.
+func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string, newPrimary *config.SiteConfig) error {
+	if sameSSHServer(oldPrimarySSH, newPrimary.SSHHost) {
+		return fmt.Errorf("--old-primary-ssh %s is the same host as the new primary %s: "+
+			"this would wipe the site that is serving", oldPrimarySSH, newPrimary.Name)
+	}
+	st, err := pgstate.Query(ctx, c.remote, newPrimary.SSHHost, newPrimary.Postgres.Port)
+	switch {
+	case err != nil:
+		return fmt.Errorf("cannot tell whether %s was promoted, so nothing was changed: %w", newPrimary.Name, err)
+	case st.InRecovery:
+		return fmt.Errorf("PostgreSQL on %s is still in recovery: it has not been promoted", newPrimary.SSHHost)
+	case st.Timeline < 2:
+		return fmt.Errorf("PostgreSQL on %s is on timeline 1: it was never promoted and did not take over, "+
+			"or pg_upgrade has reset the timeline since. If it did take over, set up the old primary by hand "+
+			"with pg_basebackup, like a new secondary (docs/testing-guide.md)", newPrimary.SSHHost)
+	}
+
+	// The new primary alone does not settle it: after a second failover, back
+	// to the first site, the site left over in between is promoted as well.
+	// Timelines cannot rank the two, because pg_upgrade resets them.
+	port := c.postgresPort(oldPrimarySSH)
+	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, port)
+	switch {
+	case errors.Is(err, pgstate.ErrNotRunning):
+		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH)
+		if err != nil {
+			return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w", err)
+		}
+		if running {
+			return fmt.Errorf("PostgreSQL runs on %s but does not listen on port %d, so nothing was changed: "+
+				"check that postgres.port is the port of the server itself, or, if you are sure that this site is "+
+				"not serving, stop it there with `sudo gitlab-ctl stop` and try again", oldPrimarySSH, port)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w "+
+			"(it needs the psql sudoers rule from SECURITY.md; if you are sure that this site is not serving, "+
+			"stop it there with `sudo gitlab-ctl stop` and try again)", err)
+	case !old.InRecovery:
+		return fmt.Errorf("PostgreSQL on %s is writable, so it may be the site that is serving, and nothing was "+
+			"changed. Check that your users are on %s, then stop the old primary there with "+
+			"`sudo gitlab-ctl stop` and try again", oldPrimarySSH, newPrimary.Name)
+	}
+	return nil
+}
+
+// postgresPort returns the port configured for the site behind an SSH
+// endpoint, whichever role the config currently gives it.
+func (c *Controller) postgresPort(sshHost string) int {
+	for _, s := range c.cfg.Secondaries {
+		if sameSSHServer(sshHost, s.SSHHost) {
+			return s.Postgres.Port
+		}
+	}
+	return c.cfg.Primary.Postgres.Port
+}
+
+// sameSSHServer compares host and port, whoever logs in. It cannot see that
+// two different names lead to one machine.
+func sameSSHServer(a, b string) bool {
+	x, errX := sshexec.ParseEndpoint(a)
+	y, errY := sshexec.ParseEndpoint(b)
+	port := func(p string) string {
+		if p == "" {
+			return "22"
+		}
+		return p
+	}
+	return errX == nil && errY == nil && strings.EqualFold(x.Host, y.Host) && port(x.Port) == port(y.Port)
 }
 
 const stepPromote = "promote postgres"
@@ -674,6 +757,8 @@ const (
 	// #nosec G101 -- a path on the remote host, not a credential. The
 	// password is written to this file over stdin at run time.
 	remotePassfile = "/var/opt/gitlab/postgresql/.syncctl-pgpass"
+	// #nosec G101 -- the password arrives on stdin.
+	stagePassfileCmd = "umask 077 && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
 )
 
 // checkRemotePGDataEmpty refuses to re-base onto a populated data
@@ -714,9 +799,7 @@ func (c *Controller) writeRemotePassfile(ctx context.Context, sshHost string, pg
 	// host:port:database:user:password — * matches any database.
 	line := fmt.Sprintf("%s:%d:*:%s:%s\n",
 		pg.Host, pg.Port, pg.ReplicationUser, pg.ReplicationPassword)
-	cmd := fmt.Sprintf("umask 077 && sudo -u gitlab-psql tee %s >/dev/null",
-		shellquote.Quote(remotePassfile))
-	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, cmd, strings.NewReader(line))
+	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, stagePassfileCmd, strings.NewReader(line))
 	if err != nil {
 		return fmt.Errorf("stage passfile on %s: %w: %s", sshHost, err, string(out))
 	}

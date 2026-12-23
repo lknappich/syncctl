@@ -83,8 +83,33 @@ func TestQueryKeepsTheCauseFromStderr(t *testing.T) {
 	if errors.Is(err, ErrHotStandbyOff) {
 		t.Errorf("err = %v, must not blame hot_standby", err)
 	}
-	if len(f.cmds) != 2 || f.cmds[0] != f.cmds[1] {
+	if len(f.cmds) != 2 || strings.TrimPrefix(f.cmds[1], "env LC_ALL=C ") != f.cmds[0] {
 		t.Errorf("commands = %q, want the same sudoers-allowed command twice", f.cmds)
+	}
+}
+
+// psql asks "Is the server running locally" whenever connect fails, also
+// when a busy server has no room for another connection.
+func TestQueryTellsAStoppedServerFromOneThatCannotBeReached(t *testing.T) {
+	for cause, stopped := range map[string]bool{
+		"No such file or directory":        true,
+		"Connection refused":               true,
+		"Permission denied":                false,
+		"Resource temporarily unavailable": false,
+	} {
+		f := &fakeRunner{err: errors.New("ssh exited with status 2"), diag: "psql: error: connection to server on socket " +
+			"\"/var/opt/gitlab/postgresql/.s.PGSQL.5432\" failed: " + cause +
+			"\n\tIs the server running locally and accepting connections on that socket?\n"}
+		_, err := Query(context.Background(), f, "s:22", 5432)
+		if errors.Is(err, ErrNotRunning) != stopped || err == nil || !strings.Contains(err.Error(), cause) {
+			t.Errorf("%s: err = %v, want not running = %t", cause, err, stopped)
+		}
+	}
+	// A missing psql is no proof either.
+	f := &fakeRunner{err: errors.New("ssh exited with status 1"),
+		diag: "sudo: /opt/gitlab/embedded/bin/psql: No such file or directory"}
+	if _, err := Query(context.Background(), f, "s:22", 5432); errors.Is(err, ErrNotRunning) {
+		t.Errorf("err = %v, want unknown", err)
 	}
 }
 

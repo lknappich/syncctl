@@ -13,7 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
@@ -43,7 +46,7 @@ func CheckWithRunner(ctx context.Context, primarySSH, secondarySSH string, runne
 	if err != nil {
 		return fmt.Errorf("secondary db_key_base: %w", err)
 	}
-	if pKey != sKey {
+	if !slices.Equal(pKey, sKey) {
 		return fmt.Errorf("%w: update the secondary's /etc/gitlab/gitlab.rb and run `gitlab-ctl reconfigure`", ErrKeyMismatch)
 	}
 	return nil
@@ -55,40 +58,90 @@ func CheckWithRunner(ctx context.Context, primarySSH, secondarySSH string, runne
 // usually unreachable, and that must not be mistaken for a mismatch.
 var ErrKeyMismatch = errors.New("db_key_base mismatch: primary and secondary keys differ")
 
+// keyContextLines is how many lines after `db_key_base:` are read. It bounds
+// how many keys of a list can be compared.
+const keyContextLines = 20
+
+var yamlKeyRe = regexp.MustCompile(`^\s*db_key_base:`)
+
+// parseSecretsYML returns the keys in a secrets.yml excerpt that starts at
+// db_key_base. Up to GitLab 19.6 it is one value. 19.7 writes a list, in which
+// the order matters: every key decrypts, the last one encrypts. Errors never
+// quote the input, which is secret.
+func parseSecretsYML(excerpt string) ([]string, error) {
+	lines := strings.Split(excerpt, "\n")
+	start := slices.IndexFunc(lines, yamlKeyRe.MatchString)
+	if start < 0 {
+		return nil, errKeyNotFound
+	}
+	end := start + 1
+	for end < len(lines) && strings.HasPrefix(strings.TrimSpace(lines[end]), "- ") {
+		end++
+	}
+	if end-start-1 >= keyContextLines {
+		return nil, fmt.Errorf("db_key_base lists %d keys or more, too many to compare", keyContextLines)
+	}
+	var doc map[string]yaml.Node
+	if yaml.Unmarshal([]byte(strings.Join(lines[start:end], "\n")), &doc) != nil {
+		return nil, errKeyUnreadable
+	}
+	node := doc["db_key_base"]
+	entries := []*yaml.Node{&node}
+	if node.Kind == yaml.SequenceNode {
+		entries = node.Content
+	}
+	var keys []string
+	for _, e := range entries {
+		if e.Kind != yaml.ScalarNode || e.Tag == "!!null" || e.Value == "" {
+			return nil, errKeyUnreadable
+		}
+		keys = append(keys, e.Value)
+	}
+	if len(keys) == 0 {
+		return nil, errKeyUnreadable
+	}
+	return keys, nil
+}
+
+var (
+	errKeyNotFound   = errors.New("db_key_base not found in secrets.yml or gitlab.rb")
+	errKeyUnreadable = errors.New("db_key_base in secrets.yml has an unknown format")
+)
+
 // fetchKey SSHes to host and extracts the db_key_base. It checks both
 // /etc/gitlab/gitlab.rb (when explicitly set) and the generated
 // /var/opt/gitlab/gitlab-rails/etc/secrets.yml (Omnibus default location).
-// Returns the key value or an error. The key is never printed by callers.
-func fetchKey(ctx context.Context, sshHost string, runner sshexec.Runner) (string, error) {
+// Returns the keys or an error. They are never printed by callers.
+func fetchKey(ctx context.Context, sshHost string, runner sshexec.Runner) ([]string, error) {
 	if err := sshexec.CheckHost(sshHost); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	key, err := tryFetchKey(ctx, sshHost, runner, true)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		key, err = tryFetchKey(ctx, sshHost, runner, false)
 		if err != nil {
-			return "", fmt.Errorf("ssh %s: %w", sshHost, err)
+			return nil, fmt.Errorf("ssh %s: %w", sshHost, err)
 		}
 	}
-	m := dbKeyRe.FindSubmatch([]byte(key))
-	if m == nil {
-		yamlRe := regexp.MustCompile(`db_key_base:\s*['"]?([A-Za-z0-9_-]+)`)
-		m = yamlRe.FindSubmatch([]byte(key))
+	if m := dbKeyRe.FindStringSubmatch(key); m != nil {
+		return []string{m[1]}, nil
 	}
-	if m == nil {
-		return "", fmt.Errorf("db_key_base not found in secrets.yml or gitlab.rb on %s", sshHost)
+	keys, err := parseSecretsYML(key)
+	if err != nil {
+		return nil, fmt.Errorf("%w on %s", err, sshHost)
 	}
-	return strings.TrimSpace(string(m[1])), nil
+	return keys, nil
 }
 
 func tryFetchKey(ctx context.Context, sshHost string, runner sshexec.Runner, withSudo bool) (string, error) {
-	cmd := "grep 'db_key_base' /var/opt/gitlab/gitlab-rails/etc/secrets.yml 2>/dev/null || grep \"gitlab_rails\\['db_key_base'\\]\" /etc/gitlab/gitlab.rb 2>/dev/null || true"
+	secrets := fmt.Sprintf("grep -A %d 'db_key_base' /var/opt/gitlab/gitlab-rails/etc/secrets.yml 2>/dev/null || ", keyContextLines)
+	cmd := secrets + "grep \"gitlab_rails\\['db_key_base'\\]\" /etc/gitlab/gitlab.rb 2>/dev/null || true"
 	if withSudo {
-		cmd = "sudo grep 'db_key_base' /var/opt/gitlab/gitlab-rails/etc/secrets.yml 2>/dev/null || " + cmd
+		cmd = "sudo " + secrets + cmd
 	}
 	out, err := runner.CombinedOutput(ctx, sshHost, cmd)
 	if err != nil {

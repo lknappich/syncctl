@@ -31,21 +31,33 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo gitlab-ctl stop/start sidekiq` | secondary/old-primary | No background jobs while a site is a replica |
 | `sudo gitlab-ctl stop puma`, `stop sidekiq` | secondary | Stop what writes to the database before promotion |
 | `sudo gitlab-ctl stop/start` | secondary/old-primary | Start GitLab after promotion; stop/start the old primary during role-swap |
-| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery (`failover`, and `serve` with `read_only_secondary`) |
+| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary, old-primary | Check whether PostgreSQL is in recovery (`failover`, `adopt-as-secondary`, and `serve` with `read_only_secondary`) |
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
+| `sudo ls -A`, `sudo -u gitlab-psql tee`, `sudo rm -f` | old-primary | Role-swap: check that the data directory is empty, stage the replication password over stdin, remove it again |
+| `sudo rm -rf`, `sudo -u gitlab-psql mkdir -p` | old-primary | Empty the PostgreSQL data directory (`adopt-as-secondary --wipe-pgdata` only) |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
 | `sudo -n rsync` | secondary (local) | Start the pull so that it can switch to the data's account (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
-| `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check (`internal/secretsparity`) |
+| `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check in `doctor` (`internal/secretsparity`) |
 
 ### Recommended sudoers configuration
 
 Configure a locked-down sudoers allowlist on each host rather than
-granting blanket `NOPASSWD: ALL`. The `psql` rule must name its exact
-arguments, with `-p` matching the secondary's `postgres.port`: a wildcard
-would give the `syncctl` account superuser SQL access. Example for the
-secondary:
+granting blanket `NOPASSWD: ALL`. Every rule names its exact arguments: a
+wildcard would, depending on the command, give the `syncctl` account
+superuser SQL access or root. `rsync` is the exception, see below. Replace
+the `<...>` placeholders with the values from your config, and set `-p` in
+the `psql` rule to that site's `postgres.port`.
+
+Any site can become the standby, so install the rules on every site. The
+`adopt-as-secondary` rules are only needed for a role-swap. The
+`--wipe-pgdata` rules let the account delete the PostgreSQL data directory
+at any time; add them for the role-swap and remove them afterwards. A `:`,
+`,` or `=` in a placeholder value, as in an IPv6 address, has to be written
+with a leading `\`.
+
+Example:
 
 ```
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
@@ -54,10 +66,21 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop puma
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
+syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote -W -D /var/opt/gitlab/postgresql/data
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -A 20 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c gitlab_rails\\\\\['db_key_base'\\\\\] /etc/gitlab/gitlab.rb
 syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
+# adopt-as-secondary, on the old primary
+syncctl ALL=(root) NOPASSWD: /usr/bin/ls -A /var/opt/gitlab/postgresql/data
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/tee /var/opt/gitlab/postgresql/.syncctl-pgpass
+Defaults!/opt/gitlab/embedded/bin/pg_basebackup env_keep += "PGPASSFILE"
+syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup -h <new-primary-host> -p <new-primary-port> -U <replication-user> -D /var/opt/gitlab/postgresql/data -X stream -c fast -R -P
+syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncctl-pgpass
+# adopt-as-secondary --wipe-pgdata only
+syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -p /var/opt/gitlab/postgresql/data
 ```
 
 The `rsync` rule is root access for the `syncctl` account: `rsync` can
@@ -69,6 +92,10 @@ The `cat` rule must be an exact-argument rule as shown. Never use a
 wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
 read any file on the host as root. The command runs as `sudo -n`, so a
 missing sudoers rule fails immediately instead of waiting for a password.
+`doctor` needs this rule on the primary as well as on every secondary. Its
+version parity check needs no sudo rule: it reads the world-readable
+`/opt/gitlab/version-manifest.txt` over SSH and asks PostgreSQL for
+`server_version_num`.
 
 The secrets parity check transfers the full plaintext
 `gitlab-secrets.json` over SSH from each host and holds it in `syncctl`

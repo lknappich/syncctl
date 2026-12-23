@@ -2,6 +2,7 @@ package failover
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,6 +25,12 @@ type fakeSites struct {
 	timeline    int
 	recoverySQL int // state queries pg_ctl promote stays in recovery for; -1 means forever
 	promoting   bool
+
+	// The old primary's answer to the state query; empty means that its
+	// PostgreSQL is stopped.
+	oldPrimary string
+	// What the process check prints there; empty means no postgres process.
+	oldProcess string
 
 	// Installed GitLab version per host, and PostgreSQL version per
 	// database host; unset means the same on both sites.
@@ -55,6 +62,17 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 			return []byte("db_key_base: " + v + "\n"), nil
 		}
 		return []byte("db_key_base: samekey\n"), nil
+	case strings.Contains(cmd, "pgrep"):
+		return []byte(cmp.Or(f.oldProcess, "1") + "\n"), nil
+	case strings.Contains(cmd, "pg_is_in_recovery") && host != "s.example:22":
+		if f.oldPrimary == "" {
+			return []byte("psql: error: connection to server on socket \"/var/opt/gitlab/postgresql/.s.PGSQL.5432\" failed: " +
+				"No such file or directory\n\tIs the server running locally and accepting connections on that socket?"), errors.New("exit status 2")
+		}
+		if f.oldPrimary == "standby" || len(f.oldPrimary) == 8 {
+			return []byte(f.oldPrimary), nil
+		}
+		return []byte(f.oldPrimary), errors.New("exit status 2")
 	case strings.Contains(cmd, "pg_is_in_recovery"):
 		if f.promoting && f.recoverySQL >= 0 {
 			if f.recoverySQL == 0 {
@@ -90,7 +108,7 @@ func (f *fakeSites) changes() []string {
 		switch {
 		case strings.Contains(cmd, "db_key_base") || strings.Contains(cmd, "version-manifest"):
 			continue
-		case strings.Contains(cmd, "pg_is_in_recovery"):
+		case strings.Contains(cmd, "pg_is_in_recovery"), strings.Contains(cmd, "pgrep"):
 			cmd = "query state"
 			if len(out) > 0 && out[len(out)-1] == cmd {
 				continue
@@ -203,7 +221,7 @@ func TestPromoteDryRunRunsNothing(t *testing.T) {
 
 // gitlab-ctl start starts sidekiq too, so it has to be stopped afterwards.
 func TestAdoptStopsSidekiqAfterStartingGitLab(t *testing.T) {
-	f := newStandby()
+	f := &fakeSites{timeline: 2} // s has been promoted
 	fc := drillController(f)
 	if err := fc.AdoptAsSecondary(context.Background(), "old.example:22", "s"); err != nil {
 		t.Fatal(err)

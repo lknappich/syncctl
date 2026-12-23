@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lknappich/syncctl/internal/sudoerstest"
 )
 
 const (
@@ -116,18 +118,16 @@ func TestE2E(t *testing.T) {
 			return err == nil && out == "1", out
 		})
 
-		const sudoers = `syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop puma
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
-syncctl ALL=(root) NOPASSWD: /opt/gitlab/embedded/bin/gitlab-rails runner *
-syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
-syncctl ALL=(root) NOPASSWD: /usr/bin/grep *
-`
+		// The allowlist is the one SECURITY.md documents, so the drill fails
+		// when a documented rule does not match what syncctl sends. rsync is
+		// the exception: SECURITY.md gives no safe rule for it, because the only
+		// rule that works amounts to root.
+		sudoers := strings.NewReplacer(
+			"<new-primary-host>", secondary,
+			"<new-primary-port>", "5432",
+			"<replication-user>", replicationUser,
+		).Replace(strings.Join(sudoerstest.Rules(t), "\n")) +
+			"\nsyncctl ALL=(root) NOPASSWD: /usr/bin/rsync *\n"
 		// The image's own sshd is disabled (GITLAB_DISABLE_OPENSSH) because its
 		// config only admits the git user. Ubuntu's sshd runs with its default
 		// config, and syncctl connects as an unprivileged user with a key and
@@ -284,6 +284,30 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 				t.Errorf("doctor check %s did not pass", want)
 			}
 		}
+	})
+
+	// dbkey reports a key it may not read the same way as a wrong one.
+	step("dbkey_readable_through_sudo", false, func(t *testing.T) {
+		out, err := syncctl(ctx, "syncctl", "dbkey")
+		t.Logf("dbkey:\n%s", out)
+		if err != nil || !strings.Contains(out, "checking "+secondary+" ... OK") {
+			t.Fatalf("dbkey: %v", err)
+		}
+	})
+
+	// Both sites got the same gitlab-secrets.json, so the keys are equal
+	// however this GitLab version writes them.
+	step("dbkey_parity", false, func(t *testing.T) {
+		out, _ := syncctl(ctx, "syncctl", "doctor")
+		if checkPassed(out, "dbkey:parity:gl-b") {
+			return
+		}
+		for _, c := range []string{primary, secondary} {
+			shape, _ := dexec(ctx, c, "", nil, "sh", "-c",
+				"grep -n -B1 -A4 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml | sed -E 's/[0-9A-Za-z]{20,}/<redacted>/g'")
+			t.Logf("%s secrets.yml:\n%s", c, shape)
+		}
+		t.Fatalf("doctor check dbkey:parity:gl-b did not pass:\n%s", out)
 	})
 
 	step("sync_runs", true, func(t *testing.T) {

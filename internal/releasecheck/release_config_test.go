@@ -94,3 +94,16 @@ func TestArchiveShipsSystemdUnit(t *testing.T) {
 		t.Errorf("deploy/syncctl.service is not in the release archive files:\n%s", files)
 	}
 }
+
+// The README tells admins to download install.sh from the release, and
+// listing it in the checksums file puts it under the release's
+// provenance attestation.
+func TestReleaseShipsInstallScript(t *testing.T) {
+	goreleaser := read(t, "../../.goreleaser.yaml")
+	for _, section := range []string{"release", "checksum"} {
+		block := firstMatch(t, goreleaser, `(?ms)^`+section+`:\n((?:[ \t]+[^\n]*\n|\n)+)`, section+" section in .goreleaser.yaml")
+		if !strings.Contains(block, "- glob: ./scripts/install.sh") {
+			t.Errorf("%s.extra_files does not include ./scripts/install.sh", section)
+		}
+	}
+}
