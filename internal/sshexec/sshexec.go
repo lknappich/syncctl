@@ -21,8 +21,11 @@ import (
 // keepalive is answered by sshd itself, so a long rsync that is silent
 // for minutes is not affected. BatchMode is deliberately not set: manual
 // runs may have to ask for a key passphrase.
+// ConnectTimeout overrides the user's ssh config, so it leaves room for a
+// slow ProxyJump and for typing its passphrase.
+const ConnectTimeout = 30 * time.Second
+
 const (
-	connectTimeoutSeconds      = "10"
 	serverAliveIntervalSeconds = "15"
 	serverAliveCountMax        = "4"
 )
@@ -226,7 +229,7 @@ func (c Config) ExtraArgs() []string {
 		args = append(args, "-o", "UserKnownHostsFile="+c.KnownHostsFile)
 	}
 	args = append(args,
-		"-o", "ConnectTimeout="+connectTimeoutSeconds,
+		"-o", fmt.Sprintf("ConnectTimeout=%d", int(ConnectTimeout/time.Second)),
 		"-o", "ServerAliveInterval="+serverAliveIntervalSeconds,
 		"-o", "ServerAliveCountMax="+serverAliveCountMax,
 	)

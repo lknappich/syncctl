@@ -117,20 +117,28 @@ Auto-failover is opt-in and dangerous.
 ## Sync never writes to a promoted site
 
 Git and file sync (`rsync --delete`, `git fetch --prune`, also when a
-webhook triggers it) write to a site only while its PostgreSQL answers
-`SELECT pg_is_in_recovery()` with true, over the `secondaries[].postgres`
-connection. If it answers false, or cannot be asked, the sync is refused,
-reported as not OK and counted in `syncctl_sync_refused{component}`.
+webhook triggers it) write to the local disk. `syncctl` does not know which
+`secondaries[]` entry is the local host, so they run only while the
+PostgreSQL of **every** configured secondary answers
+`SELECT pg_is_in_recovery()` with true, over its `secondaries[].postgres`
+connection. A standby that rejects connections because `hot_standby` is off
+counts as a standby. If one answers false, or cannot be asked, the sync of
+all entries is refused, reported as not OK and counted in
+`syncctl_sync_refused{component}`; the message names the secondary.
 
-The answer is checked before every run and every two seconds while it
+The price: one unreachable replica pauses the git and file sync of all of
+them until it answers again or is removed from the config.
+
+The answers are checked before every run and every two seconds while it
 lasts. A promotion that `serve` runs itself first cancels the running
 syncs, waits for them and starts no new ones until `serve` is restarted.
 
 What remains for a manual `syncctl failover` while a separate `serve`
 runs: a sync already running continues for up to about two seconds after
-the promotion, and a promoted site that cannot be told apart from a
-standby, because `secondaries[].postgres` points at another server, is
-not protected. Stop `serve` before a manual failover.
+the promotion (up to about twelve if the promoted site's PostgreSQL stops
+answering instead). A promoted site is not protected if its
+`secondaries[].postgres` points at another server, or if the config of this
+`serve` does not list it at all. Stop `serve` before a manual failover.
 
 ## What this is NOT
 
