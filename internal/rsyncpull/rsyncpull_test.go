@@ -3,8 +3,10 @@ package rsyncpull
 import (
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,6 +49,18 @@ func TestCommandAsRootRunsRsyncDirectly(t *testing.T) {
 	}
 	if want := argv(sshCmd); !reflect.DeepEqual(args, want) {
 		t.Errorf("args =\n%q\nwant\n%q", args, want)
+	}
+}
+
+// An account can write its own files, so it needs no sudo rule for them.
+func TestCommandAsTheOwnerNeedsNoSudo(t *testing.T) {
+	s := spec()
+	name, args := build(t, Identity{Name: s.Owner, UID: 998, GID: 997, Home: "/h"}, s)
+	if name != "rsync" || slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "--copy-as") }) {
+		t.Errorf("got %s %q, want a plain rsync", name, args)
+	}
+	if i := slices.Index(args, "-e"); args[i+1] != s.SSHCommand {
+		t.Errorf("transport = %q, want %q", args[i+1], s.SSHCommand)
 	}
 }
 
@@ -228,6 +242,9 @@ func TestSelfDescribesCurrentProcess(t *testing.T) {
 	t.Setenv("HOME", "/h")
 	t.Setenv("SSH_AUTH_SOCK", "/s")
 	want := Identity{UID: os.Geteuid(), GID: os.Getegid(), Home: "/h", AuthSock: "/s"}
+	if u, err := user.Current(); err == nil {
+		want.Name = u.Username
+	}
 	if got := Self(); got != want {
 		t.Errorf("Self() = %+v, want %+v", got, want)
 	}
