@@ -352,6 +352,47 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	// A failover stops running syncs before it promotes, and the rsync behind
+	// sudo runs as root, out of reach of syncctl's own signals. The sparse file
+	// keeps the primary busy with checksums for far longer than the wait here.
+	step("sync_stops_when_cancelled", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		large := reposDir + "/syncctl-e2e-large"
+		t.Cleanup(func() {
+			mustExec(t, ctx, primary, "", "rm", "-f", large)
+			mustExec(t, ctx, secondary, "", "sh", "-c", "pkill -x rsync; true")
+		})
+		mustExec(t, ctx, primary, "", "sh", "-c", "truncate -s 1T "+large+" && chown git:git "+large)
+
+		synced := make(chan string, 1)
+		go func() {
+			out, _ := syncctl(ctx, "syncctl", "sync")
+			synced <- out
+		}()
+		rsyncs := func() string {
+			out, _ := dexec(ctx, secondary, "", nil, "sh", "-c",
+				"ps -eo pid,ruser,euser,suser,pgid,sid,args | grep -E '[r]sync|[s]udo'")
+			return strings.TrimSpace(out)
+		}
+		poll(t, 30*time.Second, 200*time.Millisecond, "the git rsync to connect", func() (bool, string) {
+			out := rsyncs()
+			return strings.Contains(out, "rsync --server"), out
+		})
+		time.Sleep(2 * time.Second)
+		t.Logf("before:\n%s", rsyncs())
+
+		mustExec(t, ctx, secondary, "syncctl", "pkill", "-TERM", "-x", "syncctl")
+		select {
+		case out := <-synced:
+			t.Logf("sync:\n%s", out)
+		case <-time.After(15 * time.Second):
+			t.Errorf("sync still runs 15s after it was cancelled")
+		}
+		if left := rsyncs(); left != "" {
+			t.Errorf("rsync still runs after the cancel:\n%s", left)
+		}
+	})
+
 	step("sync_postgres_reports_lag", false, func(t *testing.T) {
 		skipIfKnown(t, known)
 		if !strings.Contains(syncOut, "[OK] postgres") {
