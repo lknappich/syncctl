@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/lknappich/syncctl/internal/config"
+	"github.com/lknappich/syncctl/internal/versionparity"
 )
 
 // fakeSites simulates the two hosts: it records every command and models
@@ -23,6 +24,10 @@ type fakeSites struct {
 	timeline    int
 	recoverySQL int // state queries pg_ctl promote stays in recovery for; -1 means forever
 	promoting   bool
+
+	// Installed GitLab version per host, and PostgreSQL version per
+	// database host; unset means the same on both sites.
+	gitlab, postgres map[string]string
 
 	// failOn makes the first command containing the substring fail.
 	failOn string
@@ -37,6 +42,11 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 		return []byte("boom"), errors.New("exit status 1")
 	}
 	switch {
+	case strings.Contains(cmd, "version-manifest"):
+		if v := f.gitlab[host]; v != "" {
+			return []byte(v), nil
+		}
+		return []byte("gitlab-ce 18.5.1\n"), nil
 	case strings.Contains(cmd, "db_key_base"):
 		return []byte("db_key_base: samekey\n"), nil
 	case strings.Contains(cmd, "pg_is_in_recovery"):
@@ -71,7 +81,7 @@ func (f *fakeSites) changes() []string {
 	for _, c := range f.cmds {
 		cmd, ok := strings.CutPrefix(c, "s.example:22 ")
 		switch {
-		case !ok || strings.Contains(cmd, "db_key_base"):
+		case !ok || strings.Contains(cmd, "db_key_base") || strings.Contains(cmd, "version-manifest"):
 			continue
 		case strings.Contains(cmd, "pg_is_in_recovery"):
 			cmd = "query state"
@@ -102,6 +112,14 @@ func drillController(f *fakeSites) *Controller {
 			Postgres: config.PostgresConfig{Port: 5432}}},
 		Sync: config.SyncConfig{FailoverEnabled: true},
 	}, false)
+	fc.cfg.Primary.Postgres.Host, fc.cfg.Secondaries[0].Postgres.Host = "p.db", "s.db"
+	fc.openDB = func(_ context.Context, pg config.PostgresConfig) (versionparity.Querier, func(), error) {
+		v := f.postgres[pg.Host]
+		if v == "" {
+			v = "160004"
+		}
+		return versionRow(v), func() {}, nil
+	}
 	fc.remote = f
 	fc.out = &bytes.Buffer{}
 	fc.primaryDown.Store(true)
@@ -395,4 +413,72 @@ func (u unreachable) Output(ctx context.Context, host, cmd string) ([]byte, erro
 
 func (u unreachable) CombinedOutput(ctx context.Context, host, cmd string) ([]byte, error) {
 	return u.Output(ctx, host, cmd)
+}
+
+type versionRow string
+
+func (v versionRow) QueryRow(context.Context, string, ...any) versionparity.Row { return v }
+
+func (v versionRow) Scan(dest ...any) error {
+	*(dest[0].(*string)) = string(v)
+	return nil
+}
+
+func TestPromoteBlocksOnAProvenVersionMismatch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		breakIt func(*fakeSites)
+		want    string
+	}{
+		"gitlab minor": {func(f *fakeSites) { f.gitlab = map[string]string{"s.example:22": "gitlab-ce 18.4.1"} }, "GitLab version mismatch"},
+		"gitlab major": {func(f *fakeSites) { f.gitlab = map[string]string{"s.example:22": "gitlab-ce 17.5.1"} }, "GitLab version mismatch"},
+		"postgres":     {func(f *fakeSites) { f.postgres = map[string]string{"s.db": "150008"} }, "PostgreSQL major version mismatch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStandby()
+			tc.breakIt(f)
+			fc := drillController(f)
+			fc.SetForce(true)
+			err := fc.Promote(context.Background(), "s")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v", err)
+			}
+			if got := f.mutations(); len(got) != 0 {
+				t.Fatalf("changed %q", got)
+			}
+		})
+	}
+}
+
+// Only a proven mismatch blocks: the primary is normally dead.
+func TestPromoteContinuesWhenVersionsCannotBeCompared(t *testing.T) {
+	for name, breakIt := range map[string]func(*fakeSites, *Controller){
+		"patch differs": func(f *fakeSites, _ *Controller) {
+			f.gitlab = map[string]string{"s.example:22": "gitlab-ce 18.5.2"}
+		},
+		"primary manifest unreadable": func(f *fakeSites, _ *Controller) {
+			f.gitlab = map[string]string{"p.example:22": "no such file"}
+		},
+		"primary database unreachable": func(_ *fakeSites, fc *Controller) {
+			open := fc.openDB
+			fc.openDB = func(ctx context.Context, pg config.PostgresConfig) (versionparity.Querier, func(), error) {
+				if pg.Host == "p.db" {
+					return nil, nil, errors.New("connection refused")
+				}
+				return open(ctx, pg)
+			}
+		},
+		"no primary ssh_host": func(_ *fakeSites, fc *Controller) { fc.cfg.Primary.SSHHost = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStandby()
+			fc := drillController(f)
+			breakIt(f, fc)
+			if err := fc.Promote(context.Background(), "s"); err != nil {
+				t.Fatal(err)
+			}
+			if f.inRecovery {
+				t.Fatal("not promoted")
+			}
+		})
+	}
 }

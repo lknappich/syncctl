@@ -97,9 +97,13 @@ Human-gated by default. The failover controller monitors primary health
 via HTTP checks. After 3 consecutive failures (configurable quorum), the
 primary is declared down. Promotion runs the sequence: verify primary
 down → verify the secondary is a standby → verify `db_key_base` parity →
-stop Puma and Sidekiq (PostgreSQL keeps running) → `pg_ctl promote` →
-wait until `pg_is_in_recovery()` is false → disable read-only → start
-services.
+verify GitLab and PostgreSQL version parity → stop Puma and Sidekiq
+(PostgreSQL keeps running) → `pg_ctl promote` → wait until
+`pg_is_in_recovery()` is false → disable read-only → start services.
+
+The parity checks block only on a proven mismatch (`db_key_base`, GitLab
+major.minor, PostgreSQL major), also with `--force`. A value that cannot
+be read, normally because the primary is down, is a warning.
 
 A run that failed before the promotion can simply be repeated. A
 secondary that is not in recovery is refused, because it may be left over

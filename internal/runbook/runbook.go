@@ -82,7 +82,8 @@ Rehearse it first with --dry-run in place of --yes. If the primary is
 still answering health checks and you are promoting deliberately, add
 --force — that is the split-brain case, so be sure.
 
-The command checks that the secondary is a standby, stops Puma and
+The command checks that the secondary is a standby and refuses a proven
+db_key_base or version mismatch, then stops Puma and
 Sidekiq there, runs pg_ctl promote
 while PostgreSQL keeps running, waits until ` + "`pg_is_in_recovery()`" + ` is
 false, and starts GitLab. If it fails before the promotion, fix the cause

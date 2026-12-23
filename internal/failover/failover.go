@@ -21,6 +21,7 @@ import (
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/shellquote"
 	"github.com/lknappich/syncctl/internal/sshexec"
+	"github.com/lknappich/syncctl/internal/versionparity"
 )
 
 // Controller monitors primary health and orchestrates failover.
@@ -39,6 +40,9 @@ type Controller struct {
 	client        *http.Client
 	out           io.Writer
 	remote        sshexec.Runner
+
+	// openDB connects to a site's PostgreSQL for the version check.
+	openDB func(context.Context, config.PostgresConfig) (versionparity.Querier, func(), error)
 
 	// How long a check may wait for the primary, which is usually dead.
 	parityTimeout time.Duration
@@ -76,6 +80,7 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 		dryRun:        dryRun,
 		client:        &http.Client{Timeout: 5 * time.Second},
 		out:           os.Stdout,
+		openDB:        openPool,
 
 		parityTimeout:  30 * time.Second,
 		promoteTimeout: 5 * time.Minute,
@@ -371,6 +376,7 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 			return err
 		}},
 		{"verify db_key_base parity", c.verifyDBKeyParity(secondary)},
+		{"verify version parity", c.verifyVersionParity(secondary)},
 		{"stop application services on secondary", func(ctx context.Context) error {
 			st, err := c.secondaryState(ctx, secondary)
 			if err != nil || !st.InRecovery {
