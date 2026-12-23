@@ -143,7 +143,7 @@ func TestAdoptKeepsThePassfileTheStandbyNeeds(t *testing.T) {
 		removed bool
 	}{
 		"success":                 {"", false},
-		"backup failed":           {"pg_basebackup", true},
+		"backup failed":           {"/pg_basebackup -w", true},
 		"start failed":            {"gitlab-ctl start", false},
 		"data directory not read": {"ls -A", false}, // may belong to an earlier swap
 	} {
@@ -182,5 +182,29 @@ func TestAdoptStagesAPrivatePassfileAndNeverPrompts(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(f.cmds, "\n"), "/pg_basebackup -w ") {
 		t.Errorf("commands: %q", f.cmds)
+	}
+}
+
+// After an interrupted run the backup goes on; a second one would delete the
+// directory it writes to.
+func TestAdoptWaitsForAnInterruptedBackup(t *testing.T) {
+	f := &fakeSites{timeline: 2, oldBackup: "0"}
+	fc := drillController(f)
+	fc.SetWipePGData(true)
+	err := fc.AdoptAsSecondary(context.Background(), "p.example:22", "s")
+	if err == nil || !strings.Contains(err.Error(), "pg_basebackup") || len(f.mutations()) != 0 {
+		t.Fatalf("err = %v, changed %q", err, f.mutations())
+	}
+}
+
+// The populated directory may be a replica that works.
+func TestAdoptRefusesAPopulatedDirectoryBeforeStoppingGitLab(t *testing.T) {
+	f := &fakeSites{timeline: 2, oldPrimary: "standby", oldPGData: "PG_VERSION\n"}
+	err := drillController(f).AdoptAsSecondary(context.Background(), "p.example:22", "s")
+	if err == nil || !strings.Contains(err.Error(), "--wipe-pgdata") {
+		t.Fatalf("err = %v", err)
+	}
+	if slices.Contains(f.cmds, "p.example:22 sudo gitlab-ctl stop") {
+		t.Fatalf("stopped GitLab before it refused: %q", f.cmds)
 	}
 }
