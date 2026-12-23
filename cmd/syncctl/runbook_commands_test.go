@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -184,7 +185,8 @@ func TestFailoverPrintsCommandsWithTheConfigItUsed(t *testing.T) {
 		root.SetArgs([]string{"-c", cfgPath, "--dry-run", "failover", "--secondary", "s1"})
 		return root.Execute()
 	})
-	printed := printedSyncctlCommands(out)
+	// "`syncctl serve`" is named as the thing to stop, not to run.
+	printed := slices.DeleteFunc(printedSyncctlCommands(out), func(c string) bool { return c == "serve" })
 	if len(printed) == 0 {
 		t.Fatalf("no command printed:\n%s", out)
 	}

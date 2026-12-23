@@ -111,13 +111,17 @@ After promoting that site, set ` + "`'enabled' => false`" + ` and reconfigure ag
 
 ### Post-failover checklist
 
-1. Update DNS to point the primary hostname to the new primary's IP.
-2. Re-point CI runners: update ` + "`config.toml`" + ` ` + "`url`" + ` to the new primary.
-3. Update any external integrations (Slack, JIRA, etc.) with the new URL.
-4. Verify webhook delivery by checking a sample project's webhook logs.
-5. Verify access tokens work by making an authenticated API call.
+1. Stop ` + "`syncctl serve`" + ` wherever it runs, and keep it stopped until the
+   config has the new roles. It still syncs from {{.Primary.Name}}, so it would
+   copy old data over the new primary. Swap the roles in the config after
+   adopt-as-secondary (section 2), which needs the old roles.
+2. Update DNS to point the primary hostname to the new primary's IP.
+3. Re-point CI runners: update ` + "`config.toml`" + ` ` + "`url`" + ` to the new primary.
+4. Update any external integrations (Slack, JIRA, etc.) with the new URL.
+5. Verify webhook delivery by checking a sample project's webhook logs.
+6. Verify access tokens work by making an authenticated API call.
 {{- if gt (len .Secondaries) 1}}
-6. Each secondary you did not promote (of {{secondaryNames .}}) still
+7. Each secondary you did not promote (of {{secondaryNames .}}) still
    replicates from {{.Primary.Name}}; syncctl does not re-point it.
    Re-point each to the new primary, or re-base it with pg_basebackup.
 {{- end}}

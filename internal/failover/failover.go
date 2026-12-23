@@ -366,12 +366,15 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	}
 	w := c.out
 	_, _ = fmt.Fprintln(w, "\n=== POST-FAILOVER RUNBOOK ===")
-	_, _ = fmt.Fprintln(w, "1. Update DNS to point to the new primary:", promoted.ExternalURL)
-	_, _ = fmt.Fprintln(w, "2. Re-point CI runners to the new primary coordinator URL")
-	_, _ = fmt.Fprintln(w, "3. Update any integrations that reference the old primary URL")
-	_, _ = fmt.Fprintf(w, "4. When the old primary recovers, run: %s --new-primary %s --old-primary-ssh %s\n",
+	_, _ = fmt.Fprintf(w, "1. Stop `syncctl serve` wherever it runs, and keep it stopped until the config has the new roles. "+
+		"It still syncs from %s, so it would copy old data over the new primary. "+
+		"Swap the roles in the config after step 5, which needs the old roles\n", c.cfg.Primary.Name)
+	_, _ = fmt.Fprintln(w, "2. Update DNS to point to the new primary:", promoted.ExternalURL)
+	_, _ = fmt.Fprintln(w, "3. Re-point CI runners to the new primary coordinator URL")
+	_, _ = fmt.Fprintln(w, "4. Update any integrations that reference the old primary URL")
+	_, _ = fmt.Fprintf(w, "5. When the old primary recovers, run: %s --new-primary %s --old-primary-ssh %s\n",
 		c.command("adopt-as-secondary"), shellquote.Quote(promoted.Name), oldPrimarySSH)
-	_, _ = fmt.Fprintln(w, "5. Verify webhook secrets and access tokens work (behavioral check)")
+	_, _ = fmt.Fprintln(w, "6. Verify webhook secrets and access tokens work (behavioral check)")
 	_, _ = fmt.Fprintln(w, "Registry: if you set it read-only on this site (maintenance readonly in registry['storage'] "+
 		"in gitlab.rb), disable that and run `gitlab-ctl reconfigure`, or pushes keep failing")
 
@@ -382,7 +385,7 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 		}
 	}
 	if len(others) > 0 {
-		_, _ = fmt.Fprintf(w, "6. Secondaries %s still replicate from the old primary %s; syncctl does not re-point them. "+
+		_, _ = fmt.Fprintf(w, "7. Secondaries %s still replicate from the old primary %s; syncctl does not re-point them. "+
 			"Re-point each to %s (or re-base it with pg_basebackup) before relying on it\n",
 			strings.Join(others, ", "), c.cfg.Primary.Name, promoted.Name)
 	}

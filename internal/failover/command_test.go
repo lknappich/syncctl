@@ -1,6 +1,7 @@
 package failover
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -28,5 +29,26 @@ func TestPromoteTimeoutGivesOneInstruction(t *testing.T) {
 	}
 	if n := strings.Count(err.Error(), "syncctl failover"); n != 1 || !strings.Contains(err.Error(), "--resume") {
 		t.Errorf("err names %d commands:\n%v", n, err)
+	}
+}
+
+// serve still syncs from the old primary; left running it copies old data
+// over the new one, so stopping it comes before everything else.
+func TestPostFailoverRunbookStartsByStoppingServe(t *testing.T) {
+	fc := drillController(newStandby())
+	var out bytes.Buffer
+	fc.out = &out
+	if err := fc.Promote(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	_, items, _ := strings.Cut(out.String(), "=== POST-FAILOVER RUNBOOK ===\n")
+	first, rest, _ := strings.Cut(items, "\n2. ")
+	for _, want := range []string{"1. ", "syncctl serve", "old data over the new primary", "config"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first item lacks %q:\n%s", want, first)
+		}
+	}
+	if !strings.HasPrefix(rest, "Update DNS") {
+		t.Errorf("second item = %q", rest)
 	}
 }

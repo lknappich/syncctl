@@ -206,7 +206,7 @@ func TestRunbookDoesNotChooseAFailoverTargetByConfigOrder(t *testing.T) {
 		"    syncctl failover --secondary <name> --yes\n",
 		"one of: s1, s2, s3.",
 		"promotes nothing: `failover.promote_secondary` is unset",
-		"6. Each secondary you did not promote (of s1, s2, s3) still\n   replicates from p",
+		"7. Each secondary you did not promote (of s1, s2, s3) still\n   replicates from p",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("runbook missing %q:\n%s", want, out)
@@ -272,5 +272,22 @@ func TestRunbookExplainsRegistryReadOnly(t *testing.T) {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("runbook does not mention %q", want)
 		}
+	}
+}
+
+func TestRunbookChecklistStartsByStoppingServe(t *testing.T) {
+	var buf bytes.Buffer
+	if err := Generate(&buf, &config.Config{
+		Primary:     config.SiteConfig{Name: "p"},
+		Secondaries: []config.SiteConfig{{Name: "s"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	content := buf.String()
+	_, list, ok := strings.Cut(content, "### Post-failover checklist\n\n")
+	first, _, _ := strings.Cut(list, "\n2. ")
+	if !ok || !strings.HasPrefix(first, "1. Stop `syncctl serve`") ||
+		!strings.Contains(first, "old data over the new primary") {
+		t.Errorf("first checklist item:\n%s", first)
 	}
 }
