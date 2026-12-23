@@ -70,7 +70,7 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote -W -D /var/opt/gitlab/postgresql/data
-syncctl ALL=(root) NOPASSWD: /usr/bin/grep db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
+syncctl ALL=(root) NOPASSWD: /usr/bin/grep -A 20 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c gitlab_rails\\\\\['db_key_base'\\\\\] /etc/gitlab/gitlab.rb
 # adopt-as-secondary, on the old primary
