@@ -2,6 +2,7 @@ package localcmd
 
 import (
 	"os/exec"
+	"syscall"
 	"time"
 )
 
@@ -10,5 +11,8 @@ import (
 const waitDelay = 5 * time.Second
 
 func bound(cmd *exec.Cmd) {
+	// SIGTERM lets rsync stop its receiver and git remove its lock files;
+	// WaitDelay still kills a command that does not react.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = waitDelay
 }
