@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -537,20 +538,29 @@ func newDBKeyCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Second)
-			defer cancel()
-			for _, s := range cfg.Secondaries {
-				fmt.Printf("checking %s ... ", s.Name)
-				if err := dbkey.Check(ctx, cfg.Primary.SSHHost, s.SSHHost); err != nil {
-					fmt.Printf("MISMATCH: %v\n", err)
-				} else {
-					fmt.Println("OK")
-				}
-			}
+			checkDBKeys(sigCtx, os.Stdout, cfg, sshexec.Default)
 			return nil
 		},
 	}
 	return cmd
+}
+
+// dbkeyTimeout is per secondary, so that a hung one does not use up the
+// time of those after it.
+var dbkeyTimeout = time.Minute
+
+func checkDBKeys(ctx context.Context, w io.Writer, cfg *config.Config, runner sshexec.Runner) {
+	for _, s := range cfg.Secondaries {
+		_, _ = fmt.Fprintf(w, "checking %s ... ", s.Name)
+		siteCtx, cancel := context.WithTimeout(ctx, dbkeyTimeout)
+		err := dbkey.CheckWithRunner(siteCtx, cfg.Primary.SSHHost, s.SSHHost, runner)
+		cancel()
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "MISMATCH: %v\n", err)
+		} else {
+			_, _ = fmt.Fprintln(w, "OK")
+		}
+	}
 }
 
 // --- failover subcommand ---
@@ -735,6 +745,10 @@ func findSecondary(cfg *config.Config, name string) (*config.SiteConfig, error) 
 
 // --- doctor subcommand ---
 
+// doctorTimeout covers a hung primary: each SSH check of it waits for the
+// connect timeout, more of them with every secondary.
+const doctorTimeout = 10 * time.Minute
+
 func newDoctorCmd(g *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "doctor",
@@ -749,7 +763,7 @@ func newDoctorCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 2*time.Minute)
+			ctx, cancel := context.WithTimeout(sigCtx, doctorTimeout)
 			defer cancel()
 			result := doctor.Run(ctx, cfg)
 			result.Print()
