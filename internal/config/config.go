@@ -178,8 +178,8 @@ type SyncConfig struct {
 	FailoverEnabled bool `yaml:"failover_enabled"`
 
 	// ReadOnlySecondary: if true, the serve command applies the
-	// write-suppression measures in internal/readonly (registry read-only,
-	// Sidekiq paused, no writable repository storage). These reduce the
+	// write-suppression measures in internal/readonly (Sidekiq
+	// stopped). These reduce the
 	// surface but do not block every write path — front the replica with a
 	// proxy that rejects mutating methods if you need a hard guarantee.
 	ReadOnlySecondary bool `yaml:"read_only_secondary"`

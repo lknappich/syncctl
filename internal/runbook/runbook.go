@@ -82,15 +82,47 @@ Rehearse it first with --dry-run in place of --yes. If the primary is
 still answering health checks and you are promoting deliberately, add
 --force — that is the split-brain case, so be sure.
 
+The command checks that the secondary is a standby and refuses a proven
+db_key_base or version mismatch, then stops Puma and
+Sidekiq there, runs pg_ctl promote
+while PostgreSQL keeps running, waits until ` + "`pg_is_in_recovery()`" + ` is
+false, and starts GitLab. If it fails before the promotion, fix the cause
+and run the same command again. If it fails after it, add --resume; the
+error prints the full command.
+
+Without --resume a secondary that is already writable is refused: it may be
+left over from an earlier failover and hold stale data. Use --resume only
+when you know that the previous run on that secondary stopped halfway.
+
+### Registry read-only mode
+
+syncctl does not edit gitlab.rb. To block pushes to a secondary's
+registry, add its maintenance mode to the ` + "`registry['storage']`" + ` hash on
+that host, keeping your existing storage keys, and run
+` + "`gitlab-ctl reconfigure`" + `:
+
+    registry['storage'] = {
+      # ...your existing storage configuration...
+      'maintenance' => { 'readonly' => { 'enabled' => true } }
+    }
+
+See https://docs.gitlab.com/administration/packages/container_registry/.
+After promoting that site, set ` + "`'enabled' => false`" + ` and reconfigure again.
+
 ### Post-failover checklist
 
-1. Update DNS to point the primary hostname to the new primary's IP.
-2. Re-point CI runners: update ` + "`config.toml`" + ` ` + "`url`" + ` to the new primary.
-3. Update any external integrations (Slack, JIRA, etc.) with the new URL.
-4. Verify webhook delivery by checking a sample project's webhook logs.
-5. Verify access tokens work by making an authenticated API call.
+1. Stop ` + "`syncctl serve`" + ` wherever it runs, and keep it stopped until the
+   config has the new roles. It is still configured to sync from
+   {{.Primary.Name}}. syncctl refuses to write to a site that is not a standby,
+   but only stopping it rules out copying old data over the new primary. Swap the roles in the config after
+   adopt-as-secondary (section 2), which needs the old roles.
+2. Update DNS to point the primary hostname to the new primary's IP.
+3. Re-point CI runners: update ` + "`config.toml`" + ` ` + "`url`" + ` to the new primary.
+4. Update any external integrations (Slack, JIRA, etc.) with the new URL.
+5. Verify webhook delivery by checking a sample project's webhook logs.
+6. Verify access tokens work by making an authenticated API call.
 {{- if gt (len .Secondaries) 1}}
-6. Each secondary you did not promote (of {{secondaryNames .}}) still
+7. Each secondary you did not promote (of {{secondaryNames .}}) still
    replicates from {{.Primary.Name}}; syncctl does not re-point it.
    Re-point each to the new primary, or re-base it with pg_basebackup.
 {{- end}}

@@ -3,13 +3,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 
@@ -21,6 +25,7 @@ import (
 	"github.com/lknappich/syncctl/internal/logging"
 	"github.com/lknappich/syncctl/internal/metrics"
 	"github.com/lknappich/syncctl/internal/pgsetup"
+	"github.com/lknappich/syncctl/internal/pgstate"
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/reconciler"
 	"github.com/lknappich/syncctl/internal/reconciler/apivalidator"
@@ -33,8 +38,10 @@ import (
 	"github.com/lknappich/syncctl/internal/reconciler/registry"
 	"github.com/lknappich/syncctl/internal/runbook"
 	"github.com/lknappich/syncctl/internal/sla"
+	"github.com/lknappich/syncctl/internal/sshexec"
 	"github.com/lknappich/syncctl/internal/version"
 	"github.com/lknappich/syncctl/internal/webhook"
+	"github.com/lknappich/syncctl/internal/writeguard"
 )
 
 func main() {
@@ -183,17 +190,17 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 				os.Interrupt, syscall.SIGTERM)
 			defer cancel()
 
-			recs, cleanup, err := buildReconcilers(ctx, cfg, g.dryRun)
+			// The failover controller closes it before it promotes.
+			gate := writeguard.NewGate()
+			recs, cleanup, err := buildReconcilers(ctx, cfg, g.dryRun, gate)
 			if err != nil {
 				return fmt.Errorf("build reconcilers: %w", err)
 			}
 			defer cleanup()
 
 			if cfg.Sync.ReadOnlySecondary {
-				for _, s := range cfg.Secondaries {
-					if err := readonly.Enable(ctx, s.SSHHost, g.dryRun); err != nil {
-						return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
-					}
+				if err := enableReadOnly(ctx, cfg, g.dryRun, cfg.SSHExecConfig()); err != nil {
+					return err
 				}
 			}
 
@@ -216,7 +223,8 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 
 			// Failover controller (optional).
 			if cfg.Sync.FailoverEnabled && cfg.Failover != nil {
-				fc := failover.New(cfg, g.dryRun)
+				fc := newFailoverController(cfg, g)
+				fc.SetSyncGate(gate)
 				go func() { fc.Run(ctx); errCh <- nil }()
 			}
 
@@ -235,9 +243,62 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 	}
 }
 
+// How long and how often `serve` asks for a site's role at startup, when it
+// cannot be read. Variables so that tests need not wait.
+var (
+	stateWait  = 30 * time.Second
+	statePause = 5 * time.Second
+)
+
+// enableReadOnly applies read-only mode to every secondary that is known not
+// to be promoted: after a failover the config still lists the new primary as
+// a secondary until the operator swaps the roles. A site whose role stays
+// unknown is left alone, because stopping Sidekiq on a live primary is worse
+// than leaving it running on a standby, whose database rejects writes.
+func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner sshexec.Runner) error {
+	for _, s := range cfg.Secondaries {
+		if !dryRun {
+			st, err := queryState(ctx, runner, s)
+			switch {
+			case err != nil:
+				log.Warn().Err(err).Str("secondary", s.Name).
+					Msg("cannot tell whether this site was promoted; not stopping Sidekiq there. " +
+						"If it is a standby, restart `serve` once its state can be read")
+				continue
+			case !st.InRecovery && st.Timeline > 1:
+				log.Warn().Str("secondary", s.Name).
+					Msg("PostgreSQL here has been promoted; not applying read-only mode. Update the config to the new roles")
+				continue
+			}
+		}
+		if err := readonly.EnableWithConfig(ctx, s.SSHHost, dryRun, runner); err != nil {
+			return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
+		}
+	}
+	return nil
+}
+
+// queryState retries until the role is read or stateWait has passed.
+func queryState(ctx context.Context, runner sshexec.Runner, s config.SiteConfig) (pgstate.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateWait)
+	defer cancel()
+	for {
+		st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
+		if err == nil {
+			return st, err
+		}
+		select {
+		case <-ctx.Done():
+			return st, err
+		case <-time.After(statePause):
+		}
+	}
+}
+
 // buildReconcilers constructs all enabled reconcilers and returns a
 // cleanup function to close their resources.
-func buildReconcilers(ctx context.Context, cfg *config.Config, dryRun bool) ([]reconciler.Reconciler, func(), error) {
+func buildReconcilers(ctx context.Context, cfg *config.Config, dryRun bool,
+	gate *writeguard.Gate) ([]reconciler.Reconciler, func(), error) {
 	var recs []reconciler.Reconciler
 	var cleanups []func()
 
@@ -259,7 +320,7 @@ func buildReconcilers(ctx context.Context, cfg *config.Config, dryRun bool) ([]r
 	// Postgres lag monitoring, diverging silently.
 	for i := range cfg.Secondaries {
 		s := &cfg.Secondaries[i]
-		siteRecs, err := buildSiteReconcilers(ctx, cfg, s, pgRec, dryRun)
+		siteRecs, err := buildSiteReconcilers(ctx, cfg, s, pgRec, dryRun, gate)
 		if err != nil {
 			cleanup()
 			return nil, func() {}, err
@@ -287,17 +348,24 @@ func metricSite(cfg *config.Config, s *config.SiteConfig) string {
 // buildSiteReconcilers constructs the reconcilers that replicate the
 // primary to one secondary.
 func buildSiteReconcilers(ctx context.Context, cfg *config.Config, s *config.SiteConfig,
-	pgRec *pgreconciler.Reconciler, dryRun bool) ([]reconciler.Reconciler, error) {
+	pgRec *pgreconciler.Reconciler, dryRun bool, gate *writeguard.Gate) ([]reconciler.Reconciler, error) {
 	var recs []reconciler.Reconciler
 	site := metricSite(cfg, s)
+
+	// Every reconciler that writes to the local disk goes through guard.
+	replicas := make([]writeguard.Replica, len(cfg.Secondaries))
+	for i, sc := range cfg.Secondaries {
+		replicas[i] = writeguard.Replica{Name: sc.Name, State: standbyState(pgRec, sc.Name)}
+	}
+	guard := func(r reconciler.Reconciler) reconciler.Reconciler { return writeguard.Wrap(r, gate, replicas) }
 
 	// Git data sync.
 	switch cfg.Primary.Git.Mode {
 	case "rsync":
-		recs = append(recs, gitrsync.New(&cfg.Primary, s, site, dryRun, cfg.SSHExecConfig()))
+		recs = append(recs, guard(gitrsync.New(&cfg.Primary, s, site, dryRun, cfg.SSHExecConfig())))
 	case "fetch":
-		recs = append(recs, gitfetch.New(cfg.Primary.SSHHost, s.Git.ReposPath, site,
-			pgRec.PrimaryPool(), dryRun, cfg.SSHExecConfig()))
+		recs = append(recs, guard(gitfetch.New(cfg.Primary.SSHHost, s.Git.ReposPath, site,
+			pgRec.PrimaryPool(), dryRun, cfg.SSHExecConfig())))
 	}
 
 	// Object storage.
@@ -309,7 +377,7 @@ func buildSiteReconcilers(ctx context.Context, cfg *config.Config, s *config.Sit
 		}
 		recs = append(recs, osRec)
 	case "fs":
-		recs = append(recs, fsstorage.New(&cfg.Primary, s, site, dryRun, cfg.SSHExecConfig()))
+		recs = append(recs, guard(fsstorage.New(&cfg.Primary, s, site, dryRun, cfg.SSHExecConfig())))
 	}
 
 	// Registry. New returns nil when either side has no registry.url —
@@ -340,20 +408,38 @@ func buildSiteReconcilers(ctx context.Context, cfg *config.Config, s *config.Sit
 	return recs, nil
 }
 
-// buildWebhookServer creates a webhook receiver wired to trigger
-// immediate git fetch for the affected project. In fetch mode it calls
-// the gitfetch reconciler's per-project FetchProject; in rsync mode or
-// when no gitfetch reconciler is available, it logs and falls back to
-// the next sweep.
-func buildWebhookServer(cfg *config.Config, recs []reconciler.Reconciler, dryRun bool) (*webhook.Server, error) {
-	var fetcher *gitfetch.Reconciler
+// standbyState asks over the control connection the postgres reconciler
+// already uses, which needs no sudo rule on the site.
+func standbyState(pgRec *pgreconciler.Reconciler, secondary string) writeguard.State {
+	return func(ctx context.Context) (bool, error) {
+		q := pgRec.SecondaryQuerier(secondary)
+		if q == nil {
+			return false, errors.New("no PostgreSQL connection")
+		}
+		var inRecovery bool
+		err := q.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&inRecovery)
+		// Not proof of a standby: a promoted server replaying WAL after a
+		// crash answers the same. The reason is in DETAIL, which Error()
+		// leaves out.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgstate.IsHotStandbyOff(pgErr.Detail) {
+			return false, pgstate.ErrHotStandbyOff
+		}
+		return inRecovery, err
+	}
+}
+
+// webhookTrigger fetches the affected project with the first reconciler
+// that can, which is a guarded one.
+func webhookTrigger(recs []reconciler.Reconciler) webhook.TriggerFunc {
+	var fetcher writeguard.ProjectFetcher
 	for _, r := range recs {
-		if gf, ok := r.(*gitfetch.Reconciler); ok {
-			fetcher = gf
+		if f, ok := r.(writeguard.ProjectFetcher); ok {
+			fetcher = f
 			break
 		}
 	}
-	trigger := func(ctx context.Context, projectPath, eventType string) error {
+	return func(ctx context.Context, projectPath, eventType string) error {
 		if fetcher != nil {
 			return fetcher.FetchProject(ctx, projectPath)
 		}
@@ -361,7 +447,15 @@ func buildWebhookServer(cfg *config.Config, recs []reconciler.Reconciler, dryRun
 			Msg("webhook received but no gitfetch reconciler; next sweep will sync")
 		return nil
 	}
-	mgr := webhook.NewTriggerManager(trigger)
+}
+
+// buildWebhookServer creates a webhook receiver wired to trigger
+// immediate git fetch for the affected project. In fetch mode it calls
+// the gitfetch reconciler's per-project FetchProject; in rsync mode or
+// when no gitfetch reconciler is available, it logs and falls back to
+// the next sweep.
+func buildWebhookServer(cfg *config.Config, recs []reconciler.Reconciler, dryRun bool) (*webhook.Server, error) {
+	mgr := webhook.NewTriggerManager(webhookTrigger(recs))
 	srv, err := webhook.NewServer(cfg.Webhook.Addr, cfg.Webhook.SecretToken, mgr.Trigger)
 	if err != nil {
 		return nil, err
@@ -473,7 +567,7 @@ func newSyncCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 5*time.Minute)
 			defer cancel()
-			recs, cleanup, err := buildReconcilers(ctx, cfg, g.dryRun)
+			recs, cleanup, err := buildReconcilers(ctx, cfg, g.dryRun, writeguard.NewGate())
 			if err != nil {
 				return err
 			}
@@ -512,20 +606,29 @@ func newDBKeyCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Second)
-			defer cancel()
-			for _, s := range cfg.Secondaries {
-				fmt.Printf("checking %s ... ", s.Name)
-				if err := dbkey.Check(ctx, cfg.Primary.SSHHost, s.SSHHost); err != nil {
-					fmt.Printf("MISMATCH: %v\n", err)
-				} else {
-					fmt.Println("OK")
-				}
-			}
+			checkDBKeys(sigCtx, os.Stdout, cfg, sshexec.Default)
 			return nil
 		},
 	}
 	return cmd
+}
+
+// dbkeyTimeout is per secondary, so that a hung one does not use up the
+// time of those after it.
+var dbkeyTimeout = time.Minute
+
+func checkDBKeys(ctx context.Context, w io.Writer, cfg *config.Config, runner sshexec.Runner) {
+	for _, s := range cfg.Secondaries {
+		_, _ = fmt.Fprintf(w, "checking %s ... ", s.Name)
+		siteCtx, cancel := context.WithTimeout(ctx, dbkeyTimeout)
+		err := dbkey.CheckWithRunner(siteCtx, cfg.Primary.SSHHost, s.SSHHost, runner)
+		cancel()
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "MISMATCH: %v\n", err)
+		} else {
+			_, _ = fmt.Fprintln(w, "OK")
+		}
+	}
 }
 
 // --- failover subcommand ---
@@ -534,6 +637,7 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	var secondaryName string
 	var confirm bool
 	var force bool
+	var resume bool
 	cmd := &cobra.Command{
 		Use:           "failover",
 		Short:         "Promote a secondary to primary (human-gated)",
@@ -556,8 +660,9 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 10*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetForce(force)
+			fc.SetResume(resume)
 			return fc.Promote(ctx, target)
 		},
 	}
@@ -566,7 +671,20 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&confirm, "yes", false, "confirm failover (required without --dry-run)")
 	cmd.Flags().BoolVar(&force, "force", false,
 		"promote even if the primary still answers health checks (risks split-brain)")
+	cmd.Flags().BoolVar(&resume, "resume", false,
+		"finish a failover that stopped after promotion: accept a secondary that is already writable")
 	return cmd
+}
+
+func newFailoverController(cfg *config.Config, g *globalFlags) *failover.Controller {
+	fc := failover.New(cfg, g.dryRun)
+	// Absolute, because the printed command may be run from elsewhere.
+	path, err := filepath.Abs(g.configPath)
+	if err != nil {
+		path = g.configPath
+	}
+	fc.SetConfigPath(path)
+	return fc
 }
 
 // failoverTarget refuses to fall back to Secondaries[0] when several are
@@ -621,7 +739,7 @@ func newAdoptCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetWipePGData(wipePGData)
 			return fc.AdoptAsSecondary(ctx, oldPrimarySSH, newPrimaryName)
 		},
@@ -695,6 +813,10 @@ func findSecondary(cfg *config.Config, name string) (*config.SiteConfig, error) 
 
 // --- doctor subcommand ---
 
+// doctorTimeout covers a hung primary: each SSH check of it waits for the
+// connect timeout, more of them with every secondary.
+const doctorTimeout = 10 * time.Minute
+
 func newDoctorCmd(g *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:           "doctor",
@@ -709,7 +831,7 @@ func newDoctorCmd(g *globalFlags) *cobra.Command {
 			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
 				os.Interrupt, syscall.SIGTERM)
 			defer sigCancel()
-			ctx, cancel := context.WithTimeout(sigCtx, 2*time.Minute)
+			ctx, cancel := context.WithTimeout(sigCtx, doctorTimeout)
 			defer cancel()
 			result := doctor.Run(ctx, cfg)
 			result.Print()

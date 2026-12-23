@@ -230,6 +230,8 @@ func syncctlConfig() string {
 		"secondaries:\n" + secondaryBlock +
 		`ssh:
   strict_host_key_checking: "no"
+sync:
+  failover_enabled: true
 metrics:
   addr: 127.0.0.1:19101
 log:

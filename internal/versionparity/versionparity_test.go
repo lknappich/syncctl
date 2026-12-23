@@ -143,3 +143,25 @@ func TestRunAndWorst(t *testing.T) {
 func (f fakeRunner) CombinedOutput(ctx context.Context, host, cmd string) ([]byte, error) {
 	return f.Output(ctx, host, cmd)
 }
+
+// Failover blocks on Mismatch only, so an unreadable version must not set it.
+func TestMismatchIsOnlySetWhenBothVersionsWereRead(t *testing.T) {
+	ctx := context.Background()
+	runner := func(s string) fakeRunner {
+		return fakeRunner{out: map[string]string{"p.example": "gitlab-ce 16.5.1", "s.example": s}}
+	}
+	if !ComparePostgres(ctx, pg("160004"), pg("150005")).Mismatch {
+		t.Error("postgres major: want Mismatch")
+	}
+	if ComparePostgres(ctx, pg("abc"), pg("150005")).Mismatch {
+		t.Error("unreadable postgres: want no Mismatch")
+	}
+	for out, want := range map[string]bool{
+		"gitlab-ce 16.6.1": true, "gitlab-ce 17.5.1": true,
+		"gitlab-ce 16.5.2": false, "gitlab-ee 16.5.1": false, "oops": false,
+	} {
+		if got := CompareGitLab(ctx, "p.example", "s.example", runner(out)).Mismatch; got != want {
+			t.Errorf("%q: Mismatch = %t, want %t", out, got, want)
+		}
+	}
+}

@@ -60,7 +60,7 @@ promotion.
 ### Sidekiq
 
 Not replicated. In-flight jobs at the moment of primary failure are
-the only accepted RPO loss. The secondary's Sidekiq is paused while in
+the only accepted RPO loss. The secondary's Sidekiq is stopped while in
 read-only mode.
 
 ## Control plane
@@ -95,11 +95,51 @@ sweep interval, with debouncing to coalesce push bursts.
 
 Human-gated by default. The failover controller monitors primary health
 via HTTP checks. After 3 consecutive failures (configurable quorum), the
-primary is declared down. Promotion runs the sequence: stop services →
-`pg_ctl promote` → disable read-only → start services → verify
-`db_key_base` parity.
+primary is declared down. Promotion runs the sequence: verify primary
+down → verify the secondary is a standby → verify `db_key_base` parity →
+verify GitLab and PostgreSQL version parity → stop Puma and Sidekiq
+(PostgreSQL keeps running) → `pg_ctl promote` → wait until
+`pg_is_in_recovery()` is false → disable read-only → start services.
+
+The parity checks block only on a proven mismatch (`db_key_base`, GitLab
+major.minor, PostgreSQL major), also with `--force`. A value that cannot
+be read, normally because the primary is down, is a warning.
+
+A run that failed before the promotion can simply be repeated. A
+secondary that is not in recovery is refused, because it may be left over
+from an earlier failover with stale data. `--resume` accepts it (if its
+timeline is above 1) to finish a run that stopped after the promotion;
+the stop and promote steps are then skipped. `--force` does not imply it
+and auto-failover never uses it.
 
 Auto-failover is opt-in and dangerous.
+
+## Sync never writes to a promoted site
+
+Git and file sync (`rsync --delete`, `git fetch --prune`, also when a
+webhook triggers it) write to the local disk. `syncctl` does not know which
+`secondaries[]` entry is the local host, so they run only while the
+PostgreSQL of **every** configured secondary answers
+`SELECT pg_is_in_recovery()` with true, over its `secondaries[].postgres`
+connection. That needs `postgresql['hot_standby'] = "on"` on every secondary:
+with `off` a standby rejects all connections, exactly like a promoted server
+recovering from a crash. If one answers false, or cannot be asked, the sync of
+all entries is refused, reported as not OK and counted in
+`syncctl_sync_refused{component}`; the message names the secondary.
+
+The price: one unreachable replica pauses the git and file sync of all of
+them until it answers again or is removed from the config.
+
+The answers are checked before every run and every two seconds while it
+lasts. A promotion that `serve` runs itself first cancels the running
+syncs, waits for them and starts no new ones until `serve` is restarted.
+
+What remains for a manual `syncctl failover` while a separate `serve`
+runs: a sync already running continues for up to about two seconds after
+the promotion (up to about twelve if the promoted site's PostgreSQL stops
+answering instead). A promoted site is not protected if its
+`secondaries[].postgres` points at another server, or if the config of this
+`serve` does not list it at all. Stop `serve` before a manual failover.
 
 ## What this is NOT
 

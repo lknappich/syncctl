@@ -17,9 +17,11 @@ import (
 
 	"github.com/lknappich/syncctl/internal/config"
 	"github.com/lknappich/syncctl/internal/dbkey"
+	"github.com/lknappich/syncctl/internal/pgstate"
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/shellquote"
 	"github.com/lknappich/syncctl/internal/sshexec"
+	"github.com/lknappich/syncctl/internal/versionparity"
 )
 
 // Controller monitors primary health and orchestrates failover.
@@ -33,9 +35,23 @@ type Controller struct {
 	autoFailover  bool
 	dryRun        bool
 	force         bool
+	resume        bool
 	wipePGData    bool
+	configPath    string
+	syncGate      SyncGate
 	client        *http.Client
 	out           io.Writer
+	remote        sshexec.Runner
+
+	// openDB connects to a site's PostgreSQL for the version check.
+	openDB func(context.Context, config.PostgresConfig) (versionparity.Querier, func(), error)
+
+	// How long a check may wait for the primary, which is usually dead.
+	parityTimeout time.Duration
+
+	// Bounds on waiting for PostgreSQL to leave recovery.
+	promoteTimeout time.Duration
+	promotePoll    time.Duration
 
 	// Replaced in tests to drive the health-check loop without HTTP or SSH.
 	healthFailures func(context.Context) int
@@ -54,6 +70,11 @@ const (
 	promotionDone
 )
 
+// errPrimaryAnswers aborts a promotion whose primary came back before
+// anything was changed.
+var errPrimaryAnswers = errors.New("the primary answers health checks again; nothing was changed " +
+	"(pass --force to promote nevertheless, which risks split-brain)")
+
 // New creates a failover controller from config.
 func New(cfg *config.Config, dryRun bool) *Controller {
 	fc := &Controller{
@@ -66,7 +87,13 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 		dryRun:        dryRun,
 		client:        &http.Client{Timeout: 5 * time.Second},
 		out:           os.Stdout,
+		openDB:        openPool,
+
+		parityTimeout:  30 * time.Second,
+		promoteTimeout: 5 * time.Minute,
+		promotePoll:    2 * time.Second,
 	}
+	fc.remote = fc.sshCfg
 	fc.healthFailures = fc.countHealthFailures
 	fc.promote = fc.Promote
 	if cfg.Failover != nil {
@@ -88,10 +115,51 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 // this behind an explicit operator flag.
 func (c *Controller) SetForce(force bool) { c.force = force }
 
+// SetResume accepts a secondary that is already writable, to finish a run
+// that stopped after the promotion. Only an operator can know that: the
+// server may just as well be left over from an earlier failover, with stale
+// data. Auto-failover never sets it.
+func (c *Controller) SetResume(resume bool) { c.resume = resume }
+
 // SetWipePGData permits `adopt-as-secondary` to delete the old
 // primary's PostgreSQL data directory before re-basing it. Destructive
 // and irreversible; gate it behind an explicit operator flag.
 func (c *Controller) SetWipePGData(wipe bool) { c.wipePGData = wipe }
+
+// SetConfigPath is the config the printed commands pass with -c: without it
+// a pasted command reads ./config.yaml.
+func (c *Controller) SetConfigPath(path string) { c.configPath = path }
+
+// command renders the start of a syncctl command for the operator.
+func (c *Controller) command(subcommand string) string {
+	cmd := "syncctl " + subcommand
+	if c.configPath != "" {
+		cmd += " -c " + shellquote.Quote(c.configPath)
+	}
+	return cmd
+}
+
+// SyncGate stops the writes of the reconcilers in this process.
+type SyncGate interface {
+	// Close returns once no write is running; none starts until Open.
+	Close(context.Context) error
+	Open()
+}
+
+// SetSyncGate makes a promotion stop syncing before it changes anything.
+func (c *Controller) SetSyncGate(g SyncGate) { c.syncGate = g }
+
+// How long a promotion waits for running syncs to end.
+const syncStopTimeout = 30 * time.Second
+
+func (c *Controller) stopSync(ctx context.Context) error {
+	if c.syncGate == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncStopTimeout)
+	defer cancel()
+	return c.syncGate.Close(ctx)
+}
 
 // Run starts the health-check loop. Blocks until ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) {
@@ -125,7 +193,7 @@ func (c *Controller) check(ctx context.Context) {
 			if c.autoFailover {
 				c.autoPromote(ctx)
 			} else {
-				log.Error().Msg("primary declared down; auto-failover disabled — run `syncctl failover` manually")
+				log.Error().Msg("primary declared down; auto-failover disabled — run `" + c.command("failover") + "` manually")
 			}
 		}
 	} else {
@@ -160,10 +228,19 @@ func (c *Controller) autoPromote(ctx context.Context) {
 	}
 	log.Error().Str("secondary", target).Msg("primary declared down; auto-failover triggered")
 	if err := c.promote(ctx, target); err != nil {
+		if errors.Is(err, errPrimaryAnswers) {
+			// A healthy primary ends the outage. Latching the failure
+			// would ignore a new outage starting before the next tick.
+			c.consecutiveFails.Store(0)
+			c.promotion.Store(promotionIdle)
+			log.Warn().Err(err).Str("secondary", target).Msg("auto-failover aborted")
+			return
+		}
 		c.promotion.Store(promotionFailed)
 		log.Error().Err(err).Str("secondary", target).Msgf(
 			"auto-failover failed; it will not retry until the primary recovers and fails again; "+
-				"to retry now run `syncctl failover --secondary %s --yes`", shellquote.Quote(target))
+				"to retry now run `%s --secondary %s --yes`, or the command in the error if it names one",
+			c.command("failover"), shellquote.Quote(target))
 		return
 	}
 	c.promotion.Store(promotionDone)
@@ -204,8 +281,8 @@ func (c *Controller) autoFailoverTarget() (string, error) {
 	default:
 		return "", fmt.Errorf(
 			"%d secondaries configured and failover.promote_secondary is unset; "+
-				"refusing to choose one by config order — set it, or promote manually with `syncctl failover --secondary <name> --yes`",
-			len(c.cfg.Secondaries))
+				"refusing to choose one by config order — set it, or promote manually with `%s --secondary <name> --yes`",
+			len(c.cfg.Secondaries), c.command("failover"))
 	}
 }
 
@@ -249,11 +326,12 @@ func (c *Controller) IsPrimaryDown() bool { return c.primaryDown.Load() }
 // Promote orchestrates the secondary promotion sequence.
 // Steps:
 //  1. Verify primary is down (if not auto, warn).
-//  2. Stop GitLab services on secondary.
-//  3. pg_ctl promote on secondary PG.
-//  4. Make secondary's object storage writable.
-//  5. Restart GitLab on secondary.
-//  6. Disable read-only mode.
+//  2. Stop Puma and Sidekiq on the secondary; PostgreSQL keeps running.
+//     Skipped, like step 3, when resuming on an already promoted secondary,
+//     so that the new primary is not taken down.
+//  3. pg_ctl promote, then wait until PostgreSQL has left recovery.
+//  4. Disable read-only mode.
+//  5. Start GitLab on secondary.
 //  7. Print runbook for re-pointing runners.
 func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 	secondary, err := c.findSecondary(secondaryName)
@@ -270,14 +348,23 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 
 	steps := c.promotionSteps(secondary)
 
+	promoting := false
 	for _, step := range steps {
 		log.Info().Str("step", step.name).Msg("failover step")
 		if c.dryRun {
 			_, _ = fmt.Fprintf(c.out, "[dry-run] step: %s\n", step.name)
 			continue
 		}
+		promoting = promoting || step.name == stepPromote
 		if err := step.fn(ctx); err != nil {
 			log.Error().Err(err).Str("step", step.name).Msg("failover step failed")
+			if promoting {
+				return fmt.Errorf("step %q: %w\nPostgreSQL may already be promoted. Fix the cause, then continue with: %s",
+					step.name, err, c.resumeCommand(secondaryName))
+			}
+			if c.syncGate != nil {
+				c.syncGate.Open()
+			}
 			return fmt.Errorf("step %q: %w", step.name, err)
 		}
 	}
@@ -288,6 +375,16 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 	return nil
 }
 
+// resumeCommand keeps --force when it was given: without it the same run
+// would be refused while the primary still answers.
+func (c *Controller) resumeCommand(secondaryName string) string {
+	cmd := c.command("failover") + " --secondary " + shellquote.Quote(secondaryName) + " --yes"
+	if c.force {
+		cmd += " --force"
+	}
+	return cmd + " --resume"
+}
+
 func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	oldPrimarySSH := "<old-primary-host:port>"
 	if c.cfg.Primary.SSHHost != "" {
@@ -295,12 +392,18 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	}
 	w := c.out
 	_, _ = fmt.Fprintln(w, "\n=== POST-FAILOVER RUNBOOK ===")
-	_, _ = fmt.Fprintln(w, "1. Update DNS to point to the new primary:", promoted.ExternalURL)
-	_, _ = fmt.Fprintln(w, "2. Re-point CI runners to the new primary coordinator URL")
-	_, _ = fmt.Fprintln(w, "3. Update any integrations that reference the old primary URL")
-	_, _ = fmt.Fprintf(w, "4. When the old primary recovers, run: syncctl adopt-as-secondary --new-primary %s --old-primary-ssh %s\n",
-		shellquote.Quote(promoted.Name), oldPrimarySSH)
-	_, _ = fmt.Fprintln(w, "5. Verify webhook secrets and access tokens work (behavioral check)")
+	_, _ = fmt.Fprintf(w, "1. Stop `syncctl serve` wherever it runs, and keep it stopped until the config has the new roles. "+
+		"It is still configured to sync from %s. syncctl refuses to write to a site that is not a standby, "+
+		"but only stopping it rules out copying old data over the new primary. "+
+		"Swap the roles in the config after step 5, which needs the old roles\n", c.cfg.Primary.Name)
+	_, _ = fmt.Fprintln(w, "2. Update DNS to point to the new primary:", promoted.ExternalURL)
+	_, _ = fmt.Fprintln(w, "3. Re-point CI runners to the new primary coordinator URL")
+	_, _ = fmt.Fprintln(w, "4. Update any integrations that reference the old primary URL")
+	_, _ = fmt.Fprintf(w, "5. When the old primary recovers, run: %s --new-primary %s --old-primary-ssh %s\n",
+		c.command("adopt-as-secondary"), shellquote.Quote(promoted.Name), oldPrimarySSH)
+	_, _ = fmt.Fprintln(w, "6. Verify webhook secrets and access tokens work (behavioral check)")
+	_, _ = fmt.Fprintln(w, "Registry: if you set it read-only on this site (maintenance readonly in registry['storage'] "+
+		"in gitlab.rb), disable that and run `gitlab-ctl reconfigure`, or pushes keep failing")
 
 	var others []string
 	for _, s := range c.cfg.Secondaries {
@@ -309,7 +412,7 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 		}
 	}
 	if len(others) > 0 {
-		_, _ = fmt.Fprintf(w, "6. Secondaries %s still replicate from the old primary %s; syncctl does not re-point them. "+
+		_, _ = fmt.Fprintf(w, "7. Secondaries %s still replicate from the old primary %s; syncctl does not re-point them. "+
 			"Re-point each to %s (or re-base it with pg_basebackup) before relying on it\n",
 			strings.Join(others, ", "), c.cfg.Primary.Name, promoted.Name)
 	}
@@ -326,22 +429,105 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionStep {
 	return []promotionStep{
 		{"verify primary down", c.verifyPrimaryDown},
-		{"verify db_key_base parity", c.verifyDBKeyParity(secondary)},
-		{"stop gitlab services on secondary", func(ctx context.Context) error {
-			return c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl stop")
+		{"verify secondary postgres state", func(ctx context.Context) error {
+			_, err := c.secondaryState(ctx, secondary)
+			return err
 		}},
-		{"promote postgres", func(ctx context.Context) error {
-			return c.sshSecondary(ctx, secondary.SSHHost,
-				"sudo -u gitlab-psql /opt/gitlab/embedded/bin/pg_ctl promote "+
-					"-D "+shellquote.Quote(remotePGData))
+		{"verify db_key_base parity", c.verifyDBKeyParity(secondary)},
+		{"verify version parity", c.verifyVersionParity(secondary)},
+		{"stop application services on secondary", func(ctx context.Context) error {
+			st, err := c.secondaryState(ctx, secondary)
+			if err != nil || !st.InRecovery {
+				return err
+			}
+			if err := c.stopSync(ctx); err != nil {
+				return err
+			}
+			if err := c.recheckPrimary(ctx); err != nil {
+				return err
+			}
+			for _, svc := range []string{"puma", "sidekiq"} {
+				if err := c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl stop "+svc); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{stepPromote, func(ctx context.Context) error {
+			return c.promotePostgres(ctx, secondary)
 		}},
 		{"disable read-only mode", func(ctx context.Context) error {
-			return readonly.DisableWithConfig(ctx, secondary.SSHHost, c.dryRun, c.sshCfg)
+			return readonly.DisableWithConfig(ctx, secondary.SSHHost, c.dryRun, c.remote)
 		}},
 		{"start gitlab services on secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl start")
 		}},
 	}
+}
+
+// promotePostgres promotes the standby and returns only once the server
+// accepts writes. -W leaves the waiting to us: pg_ctl's own wait exits
+// nonzero after 60s although the promotion may still be replaying WAL.
+func (c *Controller) promotePostgres(ctx context.Context, secondary *config.SiteConfig) error {
+	st, err := c.secondaryState(ctx, secondary)
+	if err != nil {
+		return err
+	}
+	if !st.InRecovery {
+		log.Warn().Str("secondary", secondary.Name).Uint32("timeline", st.Timeline).
+			Msg("--resume: PostgreSQL is already promoted; not promoting again, finishing the remaining steps")
+		return nil
+	}
+	if err := c.sshSecondary(ctx, secondary.SSHHost,
+		"sudo -u gitlab-psql /opt/gitlab/embedded/bin/pg_ctl promote -W -D "+
+			shellquote.Quote(remotePGData)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.promoteTimeout)
+	defer cancel()
+	for {
+		st, err := pgstate.Query(ctx, c.remote, secondary.SSHHost, secondary.Postgres.Port)
+		if err == nil && !st.InRecovery {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			cause := ctx.Err()
+			if err != nil {
+				cause = err
+			}
+			return fmt.Errorf("PostgreSQL on %s did not leave recovery within %s (%w); "+
+				"the promotion may still be in progress: check the PostgreSQL log first",
+				secondary.SSHHost, c.promoteTimeout, cause)
+		case <-time.After(c.promotePoll):
+		}
+	}
+}
+
+// secondaryState reads the replication role of the secondary being
+// promoted. A server outside recovery is refused unless the operator asked to
+// resume, and even then only if its timeline shows a promotion: a cluster
+// that was never a replica is also outside recovery.
+func (c *Controller) secondaryState(ctx context.Context, secondary *config.SiteConfig) (pgstate.State, error) {
+	st, err := pgstate.Query(ctx, c.remote, secondary.SSHHost, secondary.Postgres.Port)
+	switch {
+	case errors.Is(err, pgstate.ErrHotStandbyOff):
+		return st, err
+	case err != nil:
+		return st, fmt.Errorf("%w (check that PostgreSQL is running there, `sudo gitlab-ctl start postgresql`, "+
+			"and that the psql sudoers rule from SECURITY.md is installed)", err)
+	case st.InRecovery:
+		return st, nil
+	case st.Timeline < 2:
+		return st, fmt.Errorf("PostgreSQL on %s is not in recovery and was never promoted: "+
+			"it is not a replica of the primary, so there is nothing to promote", secondary.SSHHost)
+	case !c.resume:
+		return st, fmt.Errorf("PostgreSQL on %s is not in recovery (timeline %d): it is already writable. "+
+			"It may be left over from an earlier failover and hold stale data. "+
+			"Only if a previous `syncctl failover` run for this secondary stopped halfway, continue with: %s",
+			secondary.SSHHost, st.Timeline, c.resumeCommand(secondary.Name))
+	}
+	return st, nil
 }
 
 // AdoptAsSecondary converts the old primary into a secondary of the new
@@ -387,11 +573,12 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 					shellquote.Quote(newPrimary.Postgres.ReplicationUser),
 					shellquote.Quote(remotePGData)))
 		}},
-		{"enable read-only mode on old primary", func(ctx context.Context) error {
-			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.sshCfg)
-		}},
 		{"start gitlab on old primary as secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, oldPrimarySSH, "sudo gitlab-ctl start")
+		}},
+		// After the start, which would otherwise start sidekiq again.
+		{"enable read-only mode on old primary", func(ctx context.Context) error {
+			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.remote)
 		}},
 	}
 
@@ -409,6 +596,8 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 	log.Info().Msg("role-swap complete — old primary is now a secondary")
 	return nil
 }
+
+const stepPromote = "promote postgres"
 
 type promotionStep struct {
 	name string
@@ -430,7 +619,9 @@ func (c *Controller) verifyDBKeyParity(secondary *config.SiteConfig) func(contex
 			log.Warn().Msg("db_key_base parity not verified: ssh_host is not configured for both sites")
 			return nil
 		}
-		err := dbkey.CheckWithConfig(ctx, c.cfg.Primary.SSHHost, secondary.SSHHost, c.sshCfg)
+		ctx, cancel := context.WithTimeout(ctx, c.parityTimeout)
+		defer cancel()
+		err := dbkey.CheckWithRunner(ctx, c.cfg.Primary.SSHHost, secondary.SSHHost, c.remote)
 		if err == nil {
 			return nil
 		}
@@ -467,6 +658,17 @@ func (c *Controller) verifyPrimaryDown(ctx context.Context) error {
 		c.primaryURL)
 }
 
+// recheckPrimary polls the primary once more directly before the first
+// change: the parity checks take long enough for it to come back. Unlike
+// verifyPrimaryDown it does not trust the cached verdict.
+func (c *Controller) recheckPrimary(ctx context.Context) error {
+	if c.force || c.healthFailures(ctx) >= c.quorum {
+		return nil
+	}
+	c.primaryDown.Store(false)
+	return fmt.Errorf("primary at %s: %w", c.primaryURL, errPrimaryAnswers)
+}
+
 const (
 	remotePGData = "/var/opt/gitlab/postgresql/data"
 	// #nosec G101 -- a path on the remote host, not a credential. The
@@ -487,7 +689,7 @@ func (c *Controller) checkRemotePGDataEmpty(ctx context.Context, sshHost string)
 			fmt.Sprintf("sudo rm -rf -- %s && sudo -u gitlab-psql mkdir -p %s",
 				shellquote.Quote(remotePGData), shellquote.Quote(remotePGData)))
 	}
-	out, err := c.sshCfg.CombinedOutput(ctx, sshHost,
+	out, err := c.remote.CombinedOutput(ctx, sshHost,
 		fmt.Sprintf("sudo ls -A %s 2>/dev/null | head -1", shellquote.Quote(remotePGData)))
 	if err != nil {
 		return fmt.Errorf("inspect %s on %s: %w: %s", remotePGData, sshHost, err, string(out))
@@ -525,7 +727,7 @@ func (c *Controller) removeRemotePassfile(ctx context.Context, sshHost string) e
 	if c.dryRun {
 		return nil
 	}
-	_, err := c.sshCfg.CombinedOutput(ctx, sshHost,
+	_, err := c.remote.CombinedOutput(ctx, sshHost,
 		fmt.Sprintf("sudo rm -f -- %s", shellquote.Quote(remotePassfile)))
 	return err
 }
@@ -534,7 +736,7 @@ func (c *Controller) sshSecondary(ctx context.Context, sshHost, command string) 
 	if err := sshexec.CheckHost(sshHost); err != nil {
 		return err
 	}
-	out, err := c.sshCfg.CombinedOutput(ctx, sshHost, command)
+	out, err := c.remote.CombinedOutput(ctx, sshHost, command)
 	if err != nil {
 		return fmt.Errorf("ssh %s: %w: %s", sshHost, err, string(out))
 	}
