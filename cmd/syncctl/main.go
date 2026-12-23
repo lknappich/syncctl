@@ -21,6 +21,7 @@ import (
 	"github.com/lknappich/syncctl/internal/logging"
 	"github.com/lknappich/syncctl/internal/metrics"
 	"github.com/lknappich/syncctl/internal/pgsetup"
+	"github.com/lknappich/syncctl/internal/pgstate"
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/reconciler"
 	"github.com/lknappich/syncctl/internal/reconciler/apivalidator"
@@ -33,6 +34,7 @@ import (
 	"github.com/lknappich/syncctl/internal/reconciler/registry"
 	"github.com/lknappich/syncctl/internal/runbook"
 	"github.com/lknappich/syncctl/internal/sla"
+	"github.com/lknappich/syncctl/internal/sshexec"
 	"github.com/lknappich/syncctl/internal/version"
 	"github.com/lknappich/syncctl/internal/webhook"
 )
@@ -190,10 +192,8 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			defer cleanup()
 
 			if cfg.Sync.ReadOnlySecondary {
-				for _, s := range cfg.Secondaries {
-					if err := readonly.Enable(ctx, s.SSHHost, g.dryRun); err != nil {
-						return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
-					}
+				if err := enableReadOnly(ctx, cfg, g.dryRun, cfg.SSHExecConfig()); err != nil {
+					return err
 				}
 			}
 
@@ -233,6 +233,30 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			}
 		},
 	}
+}
+
+// enableReadOnly applies read-only mode to every secondary that is not
+// already promoted: after a failover the config still lists the new primary
+// as a secondary until the operator swaps the roles.
+func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner sshexec.Runner) error {
+	for _, s := range cfg.Secondaries {
+		if !dryRun {
+			st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
+			switch {
+			case err != nil:
+				log.Warn().Err(err).Str("secondary", s.Name).
+					Msg("cannot tell whether this site was promoted; applying read-only mode as configured")
+			case !st.InRecovery && st.Timeline > 1:
+				log.Warn().Str("secondary", s.Name).
+					Msg("PostgreSQL here has been promoted; not applying read-only mode. Update the config to the new roles")
+				continue
+			}
+		}
+		if err := readonly.EnableWithConfig(ctx, s.SSHHost, dryRun, runner); err != nil {
+			return fmt.Errorf("enable readonly on %s: %w", s.Name, err)
+		}
+	}
+	return nil
 }
 
 // buildReconcilers constructs all enabled reconcilers and returns a

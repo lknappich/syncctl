@@ -31,7 +31,7 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo gitlab-ctl stop/start sidekiq` | secondary/old-primary | No background jobs while a site is a replica |
 | `sudo gitlab-ctl stop puma`, `stop sidekiq` | secondary | Stop what writes to the database before promotion |
 | `sudo gitlab-ctl stop/start` | secondary/old-primary | Start GitLab after promotion; stop/start the old primary during role-swap |
-| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery |
+| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery (`failover`, and `serve` with `read_only_secondary`) |
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
