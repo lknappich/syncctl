@@ -107,18 +107,24 @@ func Query(ctx context.Context, runner sshexec.Runner, host string, port int) (S
 
 // Under hidepid, pgrep finds no foreign process and says so with the same
 // status as when there is none. PID 1 is then unreadable as well.
-const processCmd = "if [ -r /proc/1/comm ]; then pgrep -u gitlab-psql -x postgres >/dev/null; echo $?; " +
+const processCmd = "if [ -r /proc/1/comm ]; then pgrep -u gitlab-psql -x %s >/dev/null; echo $?; " +
 	"else echo hidden; fi"
 
-// ProcessRunning reports whether Omnibus' PostgreSQL runs on host, whatever
-// port it listens on.
-func ProcessRunning(ctx context.Context, runner sshexec.Runner, host string) (bool, error) {
+// Programs to look for with ProcessRunning.
+const (
+	Server     = "postgres"
+	BaseBackup = "pg_basebackup"
+)
+
+// ProcessRunning reports whether Omnibus' PostgreSQL account runs program on
+// host. For the server that holds whatever port it listens on.
+func ProcessRunning(ctx context.Context, runner sshexec.Runner, host, program string) (bool, error) {
 	if err := sshexec.CheckHost(host); err != nil {
 		return false, err
 	}
-	out, err := runner.Output(ctx, host, processCmd)
+	out, err := runner.Output(ctx, host, fmt.Sprintf(processCmd, program))
 	if err != nil {
-		return false, fmt.Errorf("look for a postgres process on %s: %w", host, err)
+		return false, fmt.Errorf("look for a %s process on %s: %w", program, host, err)
 	}
 	switch s := strings.TrimSpace(string(out)); s {
 	case "0":
@@ -126,6 +132,6 @@ func ProcessRunning(ctx context.Context, runner sshexec.Runner, host string) (bo
 	case "1":
 		return false, nil
 	default:
-		return false, fmt.Errorf("look for a postgres process on %s: pgrep answered %q", host, s)
+		return false, fmt.Errorf("look for a %s process on %s: pgrep answered %q", program, host, s)
 	}
 }

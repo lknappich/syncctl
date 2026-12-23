@@ -555,7 +555,13 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 		return fmt.Errorf("role-swap step %q: %w", precondition, err)
 	}
 
+	// pg_basebackup -R makes the standby read its password from this file, so
+	// it only goes away if the backup it was staged for fails.
+	orphanedPassfile := false
 	defer func() {
+		if !orphanedPassfile {
+			return
+		}
 		if err := c.removeRemotePassfile(context.WithoutCancel(ctx), oldPrimarySSH); err != nil {
 			log.Warn().Err(err).Msg("failed to remove the staged replication passfile; remove " + remotePassfile + " manually")
 		}
@@ -569,18 +575,28 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 			return c.checkRemotePGDataEmpty(ctx, oldPrimarySSH)
 		}},
 		{"stage replication credentials on old primary", func(ctx context.Context) error {
+			orphanedPassfile = true
 			return c.writeRemotePassfile(ctx, oldPrimarySSH, newPrimary.Postgres)
 		}},
 		{"pg_basebackup from new primary", func(ctx context.Context) error {
-			return c.sshSecondary(ctx, oldPrimarySSH,
+			err := c.sshSecondary(ctx, oldPrimarySSH,
 				fmt.Sprintf("sudo -u gitlab-psql PGPASSFILE=%s "+
-					"/opt/gitlab/embedded/bin/pg_basebackup "+
+					// Without -w it asks for a missing password forever.
+					"/opt/gitlab/embedded/bin/pg_basebackup -w "+
 					"-h %s -p %d -U %s -D %s -X stream -c fast -R -P",
 					shellquote.Quote(remotePassfile),
 					shellquote.Quote(newPrimary.Postgres.Host),
 					newPrimary.Postgres.Port,
 					shellquote.Quote(newPrimary.Postgres.ReplicationUser),
 					shellquote.Quote(remotePGData)))
+			orphanedPassfile = err != nil
+			return err
+		}},
+		// The backup includes the new primary's own settings from its time as
+		// a standby. Its slot was on the old primary and is gone.
+		{"forget the replication slot of the new primary", func(ctx context.Context) error {
+			return c.sshSecondary(ctx, oldPrimarySSH,
+				"sudo -u gitlab-psql sed -i '/^primary_slot_name/d' "+shellquote.Quote(remotePGData+"/postgresql.auto.conf"))
 		}},
 		{"start gitlab on old primary as secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, oldPrimarySSH, "sudo gitlab-ctl start")
@@ -589,6 +605,11 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 		{"enable read-only mode on old primary", func(ctx context.Context) error {
 			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.remote)
 		}},
+	}
+
+	if !c.wipePGData {
+		// Only a look, and what it finds may be a replica that works.
+		steps[0], steps[1] = steps[1], steps[0]
 	}
 
 	for _, step := range steps {
@@ -633,7 +654,7 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, port)
 	switch {
 	case errors.Is(err, pgstate.ErrNotRunning):
-		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH)
+		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH, pgstate.Server)
 		if err != nil {
 			return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w", err)
 		}
@@ -641,6 +662,14 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 			return fmt.Errorf("PostgreSQL runs on %s but does not listen on port %d, so nothing was changed: "+
 				"check that postgres.port is the port of the server itself, or, if you are sure that this site is "+
 				"not serving, stop it there with `sudo gitlab-ctl stop` and try again", oldPrimarySSH, port)
+		}
+		running, err = pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH, pgstate.BaseBackup)
+		if err != nil {
+			return fmt.Errorf("cannot tell whether an earlier backup still runs, so nothing was changed: %w", err)
+		}
+		if running {
+			return fmt.Errorf("a pg_basebackup still runs on %s, probably from an interrupted run: "+
+				"wait until it has ended, then try again", oldPrimarySSH)
 		}
 		return nil
 	case err != nil:
@@ -757,8 +786,12 @@ const (
 	// #nosec G101 -- a path on the remote host, not a credential. The
 	// password is written to this file over stdin at run time.
 	remotePassfile = "/var/opt/gitlab/postgresql/.syncctl-pgpass"
+	// The file is private before the password is in it. A umask would not do:
+	// PAM may set another one for the command behind sudo, and libpq ignores
+	// a passfile that others can read.
 	// #nosec G101 -- the password arrives on stdin.
-	stagePassfileCmd = "umask 077 && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
+	stagePassfileCmd = "sudo -u gitlab-psql install -m 600 /dev/null " + remotePassfile +
+		" && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
 )
 
 // checkRemotePGDataEmpty refuses to re-base onto a populated data
@@ -770,8 +803,10 @@ func (c *Controller) checkRemotePGDataEmpty(ctx context.Context, sshHost string)
 	if c.wipePGData {
 		log.Warn().Str("path", remotePGData).
 			Msg("--wipe-pgdata: deleting the old primary's PostgreSQL data directory")
+		// PostgreSQL does not start on a data directory that others can read,
+		// and pg_basebackup keeps the mode it finds.
 		return c.sshSecondary(ctx, sshHost,
-			fmt.Sprintf("sudo rm -rf -- %s && sudo -u gitlab-psql mkdir -p %s",
+			fmt.Sprintf("sudo rm -rf -- %s && sudo -u gitlab-psql mkdir -m 700 -p %s",
 				shellquote.Quote(remotePGData), shellquote.Quote(remotePGData)))
 	}
 	out, err := c.remote.CombinedOutput(ctx, sshHost,
@@ -796,14 +831,19 @@ func (c *Controller) writeRemotePassfile(ctx context.Context, sshHost string, pg
 		log.Warn().Msg("no replication password configured; pg_basebackup will rely on the remote host's own .pgpass or trust authentication")
 		return nil
 	}
-	// host:port:database:user:password — * matches any database.
-	line := fmt.Sprintf("%s:%d:*:%s:%s\n",
-		pg.Host, pg.Port, pg.ReplicationUser, pg.ReplicationPassword)
-	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, stagePassfileCmd, strings.NewReader(line))
+	out, err := c.sshCfg.CombinedOutputStdin(ctx, sshHost, stagePassfileCmd, strings.NewReader(passfileLine(pg)))
 	if err != nil {
 		return fmt.Errorf("stage passfile on %s: %w: %s", sshHost, err, string(out))
 	}
 	return nil
+}
+
+// passfileLine is host:port:database:user:password, where * matches any
+// database and a backslash escapes the separator.
+func passfileLine(pg config.PostgresConfig) string {
+	esc := strings.NewReplacer(`\`, `\\`, `:`, `\:`)
+	return fmt.Sprintf("%s:%d:*:%s:%s\n", esc.Replace(pg.Host), pg.Port,
+		esc.Replace(pg.ReplicationUser), esc.Replace(pg.ReplicationPassword))
 }
 
 func (c *Controller) removeRemotePassfile(ctx context.Context, sshHost string) error {
