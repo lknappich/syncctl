@@ -352,9 +352,9 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
-	// A failover stops running syncs before it promotes, and the rsync behind
-	// sudo runs as root, out of reach of syncctl's own signals. The sparse file
-	// keeps the primary busy with checksums for far longer than the wait here.
+	// A cancelled sync must leave neither the root rsync behind sudo nor its ssh
+	// running. The sparse file keeps the primary busy with checksums for far
+	// longer than the wait here.
 	step("sync_stops_when_cancelled", false, func(t *testing.T) {
 		skipIfKnown(t, known)
 		large := reposDir + "/syncctl-e2e-large"
@@ -385,8 +385,8 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		select {
 		case out := <-synced:
 			t.Logf("sync:\n%s", out)
-		case <-time.After(15 * time.Second):
-			t.Errorf("sync still runs 15s after it was cancelled")
+		case <-time.After(5 * time.Second):
+			t.Errorf("sync still runs 5s after it was cancelled")
 		}
 		if left := rsyncs(); left != "" {
 			t.Errorf("rsync still runs after the cancel:\n%s", left)
