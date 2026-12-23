@@ -73,6 +73,7 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote -W -
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -A 20 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c gitlab_rails\\\\\['db_key_base'\\\\\] /etc/gitlab/gitlab.rb
+syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 # adopt-as-secondary, on the old primary
 syncctl ALL=(root) NOPASSWD: /usr/bin/ls -A /var/opt/gitlab/postgresql/data
 syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/tee /var/opt/gitlab/postgresql/.syncctl-pgpass
@@ -82,7 +83,6 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncc
 # adopt-as-secondary --wipe-pgdata only
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
 syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -p /var/opt/gitlab/postgresql/data
-syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 ```
 
 The `cat` rule must be an exact-argument rule as shown. Never use a
