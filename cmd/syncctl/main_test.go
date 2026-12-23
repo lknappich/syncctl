@@ -309,3 +309,11 @@ func TestSingleSecondaryKeepsUnqualifiedReconcilerNames(t *testing.T) {
 		}
 	}
 }
+
+// Accepting an already writable secondary is opt-in, never a default.
+func TestFailoverResumeFlagDefaultsToOff(t *testing.T) {
+	f := newFailoverCmd(&globalFlags{}).Flags().Lookup("resume")
+	if f == nil || f.DefValue != "false" {
+		t.Fatalf("resume flag = %+v", f)
+	}
+}

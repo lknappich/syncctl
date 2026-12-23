@@ -476,6 +476,9 @@ func pgInRecoveryCheck(ctx context.Context, label string, pg config.PostgresConf
 	defer cancel()
 	pool, err := pf(connCtx, pg.DSN())
 	if err != nil {
+		if c, ok := hotStandbyOffCheck(label, err); ok {
+			return c
+		}
 		return Check{Name: "pg:" + label + ":in_recovery", Category: "postgres",
 			Status: "WARN", Detail: fmt.Sprintf("connect: %v (expected if not yet bootstrapped)", err)}
 	}
@@ -483,6 +486,9 @@ func pgInRecoveryCheck(ctx context.Context, label string, pg config.PostgresConf
 	var inRecovery bool
 	err = pool.QueryRow(connCtx, "SELECT pg_is_in_recovery()").Scan(&inRecovery)
 	if err != nil {
+		if c, ok := hotStandbyOffCheck(label, err); ok {
+			return c
+		}
 		return Check{Name: "pg:" + label + ":in_recovery", Category: "postgres",
 			Status: "WARN", Detail: fmt.Sprintf("query: %v (expected if not yet bootstrapped)", err)}
 	}

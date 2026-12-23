@@ -5,8 +5,14 @@ and drive the real `syncctl` binary against them. Everything else in the
 repository is mocked; this is the check that the core path works on the real
 software.
 
-Covered today: boot, seed, `doctor`, `pg setup`, `sync`. Failover and
-`adopt-as-secondary` come in a later change.
+Covered today: boot, seed, `doctor`, `pg setup`, `sync`, and a failover drill
+that runs last because it stops `gl-a`. `adopt-as-secondary` comes in a later
+change.
+
+The drill is limited by `gl-b` running only PostgreSQL and sshd. It proves the
+promotion, a write on the promoted database, and a re-run with and without
+`--resume`. It does not prove that Puma and Sidekiq stop on a site where they
+run, that a full GitLab starts after the promotion, or that the registry works.
 
 ## Layout
 
