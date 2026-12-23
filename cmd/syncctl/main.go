@@ -241,17 +241,30 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 	}
 }
 
-// enableReadOnly applies read-only mode to every secondary that is not
-// already promoted: after a failover the config still lists the new primary
-// as a secondary until the operator swaps the roles.
+// How long and how often `serve` asks for a site's role at startup, when it
+// cannot be read. Variables so that tests need not wait.
+var (
+	stateWait  = 30 * time.Second
+	statePause = 5 * time.Second
+)
+
+// enableReadOnly applies read-only mode to every secondary that is known not
+// to be promoted: after a failover the config still lists the new primary as
+// a secondary until the operator swaps the roles. A site whose role stays
+// unknown is left alone, because stopping Sidekiq on a live primary is worse
+// than leaving it running on a standby, whose database rejects writes.
 func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner sshexec.Runner) error {
 	for _, s := range cfg.Secondaries {
 		if !dryRun {
-			st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
+			st, err := queryState(ctx, runner, s)
 			switch {
+			case errors.Is(err, pgstate.ErrHotStandbyOff):
+				// Only a server in recovery answers like that.
 			case err != nil:
 				log.Warn().Err(err).Str("secondary", s.Name).
-					Msg("cannot tell whether this site was promoted; applying read-only mode as configured")
+					Msg("cannot tell whether this site was promoted; not stopping Sidekiq there. " +
+						"If it is a standby, restart `serve` once its state can be read")
+				continue
 			case !st.InRecovery && st.Timeline > 1:
 				log.Warn().Str("secondary", s.Name).
 					Msg("PostgreSQL here has been promoted; not applying read-only mode. Update the config to the new roles")
@@ -263,6 +276,23 @@ func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner
 		}
 	}
 	return nil
+}
+
+// queryState retries until the role is read or stateWait has passed.
+func queryState(ctx context.Context, runner sshexec.Runner, s config.SiteConfig) (pgstate.State, error) {
+	ctx, cancel := context.WithTimeout(ctx, stateWait)
+	defer cancel()
+	for {
+		st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
+		if err == nil || errors.Is(err, pgstate.ErrHotStandbyOff) {
+			return st, err
+		}
+		select {
+		case <-ctx.Done():
+			return st, err
+		case <-time.After(statePause):
+		}
+	}
 }
 
 // buildReconcilers constructs all enabled reconcilers and returns a
