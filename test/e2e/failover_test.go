@@ -42,7 +42,24 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 		return out
 	}
 
+	const startSQL = "SELECT pg_postmaster_start_time()::text"
+	const markerSQL = "SELECT count(*) FROM syncctl_e2e_before_outage"
+	var started string
+
 	step("failover_primary_lost", true, func(t *testing.T) {
+		if out, err := psql(ctx, primary, "CREATE TABLE syncctl_e2e_before_outage (n int); "+
+			"INSERT INTO syncctl_e2e_before_outage VALUES (1)"); err != nil {
+			t.Fatalf("write on %s: %v\n%s", primary, err, out)
+		}
+		poll(t, time.Minute, time.Second, "the row to reach the standby", func() (bool, string) {
+			out, err := psql(ctx, secondary, markerSQL)
+			return err == nil && strings.TrimSpace(out) == "1", out
+		})
+		out, err := psql(ctx, secondary, startSQL)
+		if err != nil {
+			t.Fatalf("start time of %s: %v\n%s", secondary, err, out)
+		}
+		started = out
 		if out, err := psql(ctx, secondary, writeSQL); err == nil {
 			t.Fatalf("the standby accepted a write before the failover:\n%s", out)
 		}
@@ -55,6 +72,12 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 		t.Logf("failover (%s):\n%s", time.Since(start), out)
 		if err != nil {
 			t.Fatalf("failover: %v", err)
+		}
+		if out, err := psql(ctx, secondary, startSQL); err != nil || out != started {
+			t.Fatalf("PostgreSQL was restarted by the promotion: started %q, now %q (%v)", started, out, err)
+		}
+		if out, err := psql(ctx, secondary, markerSQL); err != nil || strings.TrimSpace(out) != "1" {
+			t.Fatalf("row written before the outage is gone: %q (%v)", out, err)
 		}
 		mustWrite(t)
 	})
