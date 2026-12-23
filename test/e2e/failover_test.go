@@ -82,6 +82,21 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 		mustWrite(t)
 	})
 
+	// The old primary is stopped here, so this shows the refusal, not what
+	// an unguarded rsync --delete would have removed.
+	step("sync_refused_after_promotion", false, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+		defer cancel()
+		out, err := syncctl(ctx, "syncctl", "sync")
+		t.Logf("sync:\n%s", out)
+		if err != nil {
+			t.Fatalf("sync: %v", err)
+		}
+		if !strings.Contains(out, "[DRIFT] git_rsync: not writing to this site: its PostgreSQL is not in recovery") {
+			t.Fatalf("git_rsync must refuse to write to the promoted site:\n%s", out)
+		}
+	})
+
 	step("failover_rerun_refused_without_resume", false, func(t *testing.T) {
 		before := identity(t)
 		out, err := failover()
