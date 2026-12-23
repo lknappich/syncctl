@@ -208,3 +208,20 @@ func TestAdoptRefusesAPopulatedDirectoryBeforeStoppingGitLab(t *testing.T) {
 		t.Fatalf("stopped GitLab before it refused: %q", f.cmds)
 	}
 }
+
+// The backup brings the new primary's postgresql.auto.conf along. If that
+// site was a standby with a slot, the replica would ask the new primary for
+// the old primary's slot and never receive anything.
+func TestAdoptForgetsTheCopiedReplicationSlot(t *testing.T) {
+	f := &fakeSites{timeline: 2}
+	if err := drillController(f).AdoptAsSecondary(context.Background(), "p.example:22", "s"); err != nil {
+		t.Fatal(err)
+	}
+	at := func(part string) int {
+		return slices.IndexFunc(f.cmds, func(c string) bool { return strings.Contains(c, part) })
+	}
+	backup, forget, start := at("/pg_basebackup -w"), at("primary_slot_name"), at("gitlab-ctl start")
+	if backup < 0 || forget < backup || start < forget {
+		t.Fatalf("backup %d, forget slot %d, start %d: %q", backup, forget, start, f.cmds)
+	}
+}

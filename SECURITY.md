@@ -36,6 +36,7 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo ls -A`, `sudo -u gitlab-psql install`, `sudo -u gitlab-psql tee`, `sudo rm -f` | old-primary | Role-swap: check that the data directory is empty, stage the replication password over stdin, remove it again if the backup fails. Otherwise it stays, readable only by `gitlab-psql`: the new standby connects with it |
 | `sudo rm -rf`, `sudo -u gitlab-psql mkdir -m 700 -p` | old-primary | Empty the PostgreSQL data directory (`adopt-as-secondary --wipe-pgdata` only) |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
+| `sudo -u gitlab-psql sed` (one fixed edit) | old-primary | Remove the copied `primary_slot_name`, whose slot does not exist on the new primary |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
 | `sudo -n rsync` | secondary (local) | Start the pull so that it can switch to the data's account (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
@@ -78,6 +79,7 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/install -m 600 /dev/null /var/opt/g
 syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/tee /var/opt/gitlab/postgresql/.syncctl-pgpass
 Defaults!/opt/gitlab/embedded/bin/pg_basebackup env_keep += "PGPASSFILE"
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup -w -h <new-primary-host> -p <new-primary-port> -U <replication-user> -D /var/opt/gitlab/postgresql/data -X stream -c fast -R -P
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/sed -i /^primary_slot_name/d /var/opt/gitlab/postgresql/data/postgresql.auto.conf
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncctl-pgpass
 # adopt-as-secondary --wipe-pgdata only
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
