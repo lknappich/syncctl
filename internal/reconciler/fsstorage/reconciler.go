@@ -111,6 +111,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) reconciler.Result {
 		default:
 			failed++
 			metrics.DriftTotal.WithLabelValues(r.Name(), "critical").Inc()
+			log.Error().Str("path", pair.Src).Str("error", logging.CommandOutput(err.Error())).
+				Msg("could not sync this fs_paths entry")
 		}
 	}
 
