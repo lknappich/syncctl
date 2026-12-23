@@ -31,6 +31,10 @@ type fakeSites struct {
 	oldPrimary string
 	// What the process check prints there; empty means no postgres process.
 	oldProcess string
+	// The same for a pg_basebackup.
+	oldBackup string
+	// What the old primary's data directory holds.
+	oldPGData string
 
 	// Installed GitLab version per host, and PostgreSQL version per
 	// database host; unset means the same on both sites.
@@ -62,6 +66,10 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 			return []byte("db_key_base: " + v + "\n"), nil
 		}
 		return []byte("db_key_base: samekey\n"), nil
+	case strings.Contains(cmd, "pgrep") && strings.Contains(cmd, "pg_basebackup"):
+		return []byte(cmp.Or(f.oldBackup, "1") + "\n"), nil
+	case strings.Contains(cmd, "sudo ls -A"):
+		return []byte(f.oldPGData), nil
 	case strings.Contains(cmd, "pgrep"):
 		return []byte(cmp.Or(f.oldProcess, "1") + "\n"), nil
 	case strings.Contains(cmd, "pg_is_in_recovery") && host != "s.example:22":

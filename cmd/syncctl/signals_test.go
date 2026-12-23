@@ -4,12 +4,15 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/lknappich/syncctl/internal/reconciler"
 )
 
 // The local rsync runs in a session of its own, so a closed terminal would
@@ -55,5 +58,36 @@ func TestClosedTerminalCancelsTheSync(t *testing.T) {
 				t.Fatalf("got %q, want %q", lines.Text(), tc.want)
 			}
 		})
+	}
+}
+
+type slowToStop struct{ started, release chan struct{} }
+
+func (slowToStop) Name() string { return "slow" }
+
+func (s slowToStop) Reconcile(context.Context) reconciler.Result {
+	close(s.started)
+	<-s.release
+	return reconciler.Result{OK: true}
+}
+
+func TestServeStaysUntilTheRunningSyncHasEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	rec := slowToStop{make(chan struct{}), make(chan struct{})}
+	stop := startSweeps(ctx, cancel, reconciler.NewRunner(time.Hour, rec))
+	<-rec.started
+	stopped := make(chan struct{})
+	go func() { stop(); close(stopped) }()
+	<-ctx.Done()
+	select {
+	case <-stopped:
+		t.Fatal("stopped while a sync was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(rec.release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not stop after the sync had ended")
 	}
 }

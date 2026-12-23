@@ -206,8 +206,7 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			errCh := make(chan error, 4)
 			go func() { errCh <- srv.Start(ctx) }()
 
-			runner := reconciler.NewRunner(cfg.Sync.SweepInterval, recs...)
-			go func() { runner.Run(ctx); errCh <- nil }()
+			defer startSweeps(ctx, cancel, reconciler.NewRunner(cfg.Sync.SweepInterval, recs...))()
 
 			// Webhook receiver (optional).
 			var whServer *webhook.Server
@@ -240,6 +239,16 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			}
 		},
 	}
+}
+
+// startSweeps runs the reconcilers until stop, which waits for them: an rsync
+// that cannot be signalled yet is tried again until it has ended, and that
+// needs syncctl to stay. cancel comes first and gives the signals their usual
+// effect back, so a second Ctrl-C still ends a syncctl that waits.
+func startSweeps(ctx context.Context, cancel context.CancelFunc, runner *reconciler.Runner) (stop func()) {
+	done := make(chan struct{})
+	go func() { defer close(done); runner.Run(ctx) }()
+	return func() { cancel(); <-done }
 }
 
 // syncContext ends on a closed terminal too. The local rsync runs in a
