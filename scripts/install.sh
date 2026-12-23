@@ -267,6 +267,7 @@ ask_yes() {
 # config_env_vars FILE prints every ${VAR} the config references, once,
 # in order of first use. Commented-out lines do not count.
 config_env_vars() {
+	# shellcheck disable=SC2016 # matches a literal ${VAR}
 	{ grep -v '^[[:space:]]*#' "$1" | grep -o '\${[A-Z_][A-Z0-9_]*}' || true; } |
 		sed 's/^\${\(.*\)}$/\1/' | awk '!seen[$0]++'
 }
