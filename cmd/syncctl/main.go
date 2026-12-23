@@ -186,8 +186,7 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 				return err
 			}
 			srv := metrics.NewServer(cfg.Metrics.Addr)
-			ctx, cancel := signal.NotifyContext(context.Background(),
-				os.Interrupt, syscall.SIGTERM)
+			ctx, cancel := syncContext()
 			defer cancel()
 
 			// The failover controller closes it before it promotes.
@@ -241,6 +240,17 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			}
 		},
 	}
+}
+
+// syncContext ends on a closed terminal too. The local rsync runs in a
+// session of its own, so it would outlive syncctl, and with it the check that
+// stops writes once a site is promoted. Under nohup the signal stays ignored.
+func syncContext() (context.Context, context.CancelFunc) {
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signal.NotifyContext(context.Background(), signals...)
 }
 
 // How long and how often `serve` asks for a site's role at startup, when it
@@ -563,8 +573,7 @@ func newSyncCmd(g *globalFlags) *cobra.Command {
 			if err := metrics.Register(metrics.Registry); err != nil {
 				return err
 			}
-			sigCtx, sigCancel := signal.NotifyContext(context.Background(),
-				os.Interrupt, syscall.SIGTERM)
+			sigCtx, sigCancel := syncContext()
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 5*time.Minute)
 			defer cancel()
