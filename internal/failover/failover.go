@@ -601,6 +601,11 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 		}},
 	}
 
+	if !c.wipePGData {
+		// Only a look, and what it finds may be a replica that works.
+		steps[0], steps[1] = steps[1], steps[0]
+	}
+
 	for _, step := range steps {
 		log.Info().Str("step", step.name).Msg("role-swap step")
 		if c.dryRun {
@@ -643,7 +648,7 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, port)
 	switch {
 	case errors.Is(err, pgstate.ErrNotRunning):
-		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH)
+		running, err := pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH, pgstate.Server)
 		if err != nil {
 			return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w", err)
 		}
@@ -651,6 +656,14 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 			return fmt.Errorf("PostgreSQL runs on %s but does not listen on port %d, so nothing was changed: "+
 				"check that postgres.port is the port of the server itself, or, if you are sure that this site is "+
 				"not serving, stop it there with `sudo gitlab-ctl stop` and try again", oldPrimarySSH, port)
+		}
+		running, err = pgstate.ProcessRunning(ctx, c.remote, oldPrimarySSH, pgstate.BaseBackup)
+		if err != nil {
+			return fmt.Errorf("cannot tell whether an earlier backup still runs, so nothing was changed: %w", err)
+		}
+		if running {
+			return fmt.Errorf("a pg_basebackup still runs on %s, probably from an interrupted run: "+
+				"wait until it has ended, then try again", oldPrimarySSH)
 		}
 		return nil
 	case err != nil:
