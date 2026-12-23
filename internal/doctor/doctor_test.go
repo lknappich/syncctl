@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/lknappich/syncctl/internal/config"
+	"github.com/lknappich/syncctl/internal/secretsparity"
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
@@ -855,8 +856,10 @@ func (m *mockRunner) Output(ctx context.Context, host, cmd string) ([]byte, erro
 type fakeSite struct {
 	sshErr   error
 	manifest string
+	secrets  string
 	pgNum    string
 	pgErr    error
+	catErr   error
 }
 
 type fakeSites map[string]*fakeSite
@@ -869,6 +872,8 @@ func (f fakeSites) CombinedOutput(_ context.Context, host, cmd string) ([]byte, 
 	switch {
 	case strings.Contains(cmd, "version-manifest"):
 		return []byte(s.manifest + "\n"), nil
+	case cmd == secretsparity.SecretsCmd:
+		return []byte(s.secrets), s.catErr
 	}
 	return []byte("1"), nil
 }
@@ -910,6 +915,7 @@ func (f fakeSites) pools(opened *[]*mockPool) PoolFactory {
 func goodSite() *fakeSite {
 	return &fakeSite{
 		manifest: "gitlab-ce 18.5.1",
+		secrets:  `{"gitlab_rails":{"db_key_base":"s3cr3t-base","otp_key_base":"s3cr3t-otp"}}`,
 		pgNum:    "160004",
 	}
 }
@@ -928,6 +934,11 @@ func parityRun(t *testing.T, sites fakeSites, secondaries ...string) *Result {
 	for i, p := range opened {
 		if !p.closed {
 			t.Errorf("pool %d left open", i)
+		}
+	}
+	for _, c := range r.Checks {
+		if strings.Contains(c.Detail, "s3cr3t") {
+			t.Errorf("secret value in %s: %s", c.Name, c.Detail)
 		}
 	}
 	return r
@@ -951,20 +962,39 @@ func TestParityChecksMatch(t *testing.T) {
 	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": goodSite()}, "sec")
 	wantCheck(t, r, "version:postgres:sec", "PASS", "16")
 	wantCheck(t, r, "version:gitlab:sec", "PASS", "18.5.1-ce")
+	wantCheck(t, r, "secrets:parity:sec", "PASS", "matches")
 }
 
 func TestParityChecksMismatchPerSecondary(t *testing.T) {
 	major := goodSite()
 	major.pgNum = "150008"
 	major.manifest = "gitlab-ce 18.4.0"
+	major.secrets = `{"gitlab_rails":{"db_key_base":"s3cr3t-base","otp_key_base":"s3cr3t-other"}}`
 	patch := goodSite()
 	patch.manifest = "gitlab-ce 18.5.2"
+	patch.secrets = `{"gitlab_rails":{"db_key_base":"s3cr3t-base"},"extra":"s3cr3t-x"}`
 	r := parityRun(t, fakeSites{"pri": goodSite(), "a": major, "b": patch}, "a", "b")
 
 	wantCheck(t, r, "version:postgres:a", "FAIL", "mismatch")
 	wantCheck(t, r, "version:gitlab:a", "FAIL", "18.4.0")
+	wantCheck(t, r, "secrets:parity:a", "FAIL", "differ: gitlab_rails.otp_key_base")
 	wantCheck(t, r, "version:postgres:b", "PASS", "16")
 	wantCheck(t, r, "version:gitlab:b", "WARN", "patch")
+	wantCheck(t, r, "secrets:parity:b", "FAIL", "only on primary: gitlab_rails.otp_key_base; only on secondary: extra")
+}
+
+func TestParityChecksUnreadableSecrets(t *testing.T) {
+	bad := goodSite()
+	bad.secrets = `{"gitlab_rails": s3cr3t-broken`
+	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": bad}, "sec")
+	wantCheck(t, r, "secrets:parity:sec", "FAIL", "not valid JSON")
+}
+
+func TestParityChecksSecretsReadFailureHidesOutput(t *testing.T) {
+	bad := goodSite()
+	bad.catErr = errors.New("exit status 1: s3cr3t-in-error")
+	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": bad}, "sec")
+	wantCheck(t, r, "secrets:parity:sec", "FAIL", "check ssh access and sudo")
 }
 
 func TestParityChecksUnreachableSecondary(t *testing.T) {
@@ -974,7 +1004,9 @@ func TestParityChecksUnreachableSecondary(t *testing.T) {
 	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": down, "ok": goodSite()}, "sec", "ok")
 	wantCheck(t, r, "version:postgres:sec", "WARN", "see pg:secondary:sec:control")
 	wantCheck(t, r, "version:gitlab:sec", "WARN", "see ssh:secondary:sec")
+	wantCheck(t, r, "secrets:parity:sec", "WARN", "see ssh:secondary:sec")
 	wantCheck(t, r, "version:postgres:ok", "PASS", "16")
+	wantCheck(t, r, "secrets:parity:ok", "PASS", "matches")
 }
 
 func TestParityChecksUnreachablePrimary(t *testing.T) {
@@ -984,4 +1016,5 @@ func TestParityChecksUnreachablePrimary(t *testing.T) {
 	r := parityRun(t, fakeSites{"pri": down, "sec": goodSite()}, "sec")
 	wantCheck(t, r, "version:postgres:sec", "WARN", "see pg:primary:control")
 	wantCheck(t, r, "version:gitlab:sec", "WARN", "see ssh:primary")
+	wantCheck(t, r, "secrets:parity:sec", "WARN", "see ssh:primary")
 }
