@@ -17,6 +17,7 @@ import (
 	"github.com/lknappich/syncctl/internal/logging"
 	"github.com/lknappich/syncctl/internal/metrics"
 	"github.com/lknappich/syncctl/internal/reconciler"
+	"github.com/lknappich/syncctl/internal/rsyncpull"
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
@@ -30,6 +31,7 @@ type Reconciler struct {
 	pathPairs []PathPair
 	dryRun    bool
 	runner    localcmd.Runner
+	self      rsyncpull.Identity
 }
 
 // PathPair describes a source path on the primary and its corresponding
@@ -47,6 +49,7 @@ func New(primary, secondary *config.SiteConfig, site string, dryRun bool, sshCfg
 		sshCfg:  sshCfg,
 		dryRun:  dryRun,
 		runner:  localcmd.Default,
+		self:    rsyncpull.Self(),
 	}
 
 	for _, p := range primary.ObjectStore.FSPaths {
@@ -145,28 +148,22 @@ func (r *Reconciler) rsyncPath(ctx context.Context, pair PathPair) error {
 	if err != nil {
 		return err
 	}
-	args := []string{
-		"-az", "--delete", "--checksum",
-		// -s stops the remote shell from expanding the path, so an
-		// fs_paths entry
-		// containing spaces or glob characters is taken literally.
-		"-s",
-		"-e", sshCmd,
-		"--rsync-path", "sudo rsync",
+	cmd, args, err := r.self.Command(rsyncpull.Spec{
+		SSHCommand:  sshCmd,
+		Destination: ep.Destination(),
+		Source:      pair.Src,
+		Target:      pair.Dst,
+		DryRun:      r.dryRun,
+	})
+	if err != nil {
+		return err
 	}
-	if r.dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args,
-		fmt.Sprintf("%s:%s/", ep.Destination(), pair.Src),
-		pair.Dst+"/",
-	)
 
-	out, err := localcmd.RunWith(ctx, r.runner, "rsync", args, nil)
+	out, err := localcmd.RunWith(ctx, r.runner, cmd, args, nil)
 	if err != nil {
 		errStr := strings.TrimSpace(string(out))
-		if strings.Contains(errStr, "No such file or directory") ||
-			strings.Contains(errStr, "change_dir") {
+		if strings.Contains(errStr, "change_dir") &&
+			strings.Contains(errStr, "No such file or directory") {
 			// A configured path that does not exist on the primary is
 			// almost always a typo in fs_paths. Counting it as synced
 			// made a misconfigured deployment report "rsynced 4 paths"

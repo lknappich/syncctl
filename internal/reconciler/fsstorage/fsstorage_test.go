@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/lknappich/syncctl/internal/config"
+	"github.com/lknappich/syncctl/internal/rsyncpull"
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
@@ -209,5 +211,50 @@ func TestMetricLabelsCarryNoFilesystemPath(t *testing.T) {
 	}
 	if strings.Contains(string(src), `WithLabelValues(r.Name()+":"+pair.Src`) {
 		t.Error("filesystem path is being used as a Prometheus label value")
+	}
+}
+
+type recordingRunner struct {
+	name string
+	args []string
+}
+
+func (m *recordingRunner) Run(_ context.Context, name string, args, _ []string) ([]byte, error) {
+	m.name, m.args = name, args
+	return nil, nil
+}
+
+func TestReconcileUnprivilegedRunsLocalRsyncUnderSudo(t *testing.T) {
+	cfg := &config.SiteConfig{SSHHost: "p", ObjectStore: config.ObjectStoreConfig{FSPaths: []string{"/uploads"}}}
+	runner := &recordingRunner{}
+	r := New(cfg, &config.SiteConfig{}, "", false, sshexec.Config{}).WithRunner(runner)
+	r.self = rsyncpull.Identity{UID: 998, GID: 997}
+	if res := r.Reconcile(context.Background()); !res.OK {
+		t.Fatalf("not OK: %s", res.Detail)
+	}
+	want := []string{
+		"-n", "rsync",
+		"-az", "--delete", "--checksum",
+		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"-s",
+		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- ssh -o StrictHostKeyChecking=accept-new",
+		"--rsync-path", "sudo rsync",
+		"p:/uploads/", "/uploads/",
+	}
+	if runner.name != "sudo" || !reflect.DeepEqual(runner.args, want) {
+		t.Errorf("%s %q, want sudo %q", runner.name, runner.args, want)
+	}
+}
+
+// A transport that cannot be executed also says "No such file or directory";
+// reading that as a missing path would report success while copying nothing.
+func TestReconcileTransportExecFailureIsNotAMissingPath(t *testing.T) {
+	cfg := &config.SiteConfig{SSHHost: "p", ObjectStore: config.ObjectStoreConfig{FSPaths: []string{"/uploads"}}}
+	r := New(cfg, &config.SiteConfig{}, "", false, sshexec.Config{}).WithRunner(&fsMockRunner{
+		err: errors.New("exit 14"),
+		out: []byte("rsync: [Receiver] Failed to exec setpriv: No such file or directory (2)"),
+	})
+	if res := r.Reconcile(context.Background()); res.OK {
+		t.Errorf("expected not-OK, got %q", res.Detail)
 	}
 }
