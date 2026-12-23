@@ -90,7 +90,7 @@ func TestEverySSHInvocationHasTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, opt := range []string{"-o ConnectTimeout=10", "-o ServerAliveInterval=15", "-o ServerAliveCountMax=4"} {
+	for _, opt := range []string{"-o ConnectTimeout=30", "-o ServerAliveInterval=15", "-o ServerAliveCountMax=4"} {
 		if !strings.Contains(strings.Join(cmd.Args, " "), opt) {
 			t.Errorf("command lacks %q: %v", opt, cmd.Args)
 		}
