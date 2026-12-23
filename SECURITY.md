@@ -39,7 +39,7 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
 | `sudo -n rsync` | secondary (local) | Start the pull so that it can switch to the data's account (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
-| `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check (`internal/secretsparity`) |
+| `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check in `doctor` (`internal/secretsparity`) |
 
 ### Recommended sudoers configuration
 
@@ -92,6 +92,10 @@ The `cat` rule must be an exact-argument rule as shown. Never use a
 wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
 read any file on the host as root. The command runs as `sudo -n`, so a
 missing sudoers rule fails immediately instead of waiting for a password.
+`doctor` needs this rule on the primary as well as on every secondary. Its
+version parity check needs no sudo rule: it reads the world-readable
+`/opt/gitlab/version-manifest.txt` over SSH and asks PostgreSQL for
+`server_version_num`.
 
 The secrets parity check transfers the full plaintext
 `gitlab-secrets.json` over SSH from each host and holds it in `syncctl`
