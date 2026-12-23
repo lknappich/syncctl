@@ -260,8 +260,6 @@ func enableReadOnly(ctx context.Context, cfg *config.Config, dryRun bool, runner
 		if !dryRun {
 			st, err := queryState(ctx, runner, s)
 			switch {
-			case errors.Is(err, pgstate.ErrHotStandbyOff):
-				// Only a server in recovery answers like that.
 			case err != nil:
 				log.Warn().Err(err).Str("secondary", s.Name).
 					Msg("cannot tell whether this site was promoted; not stopping Sidekiq there. " +
@@ -286,7 +284,7 @@ func queryState(ctx context.Context, runner sshexec.Runner, s config.SiteConfig)
 	defer cancel()
 	for {
 		st, err := pgstate.Query(ctx, runner, s.SSHHost, s.Postgres.Port)
-		if err == nil || errors.Is(err, pgstate.ErrHotStandbyOff) {
+		if err == nil {
 			return st, err
 		}
 		select {
@@ -420,11 +418,12 @@ func standbyState(pgRec *pgreconciler.Reconciler, secondary string) writeguard.S
 		}
 		var inRecovery bool
 		err := q.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&inRecovery)
-		// Only a server in recovery rejects connections for hot_standby
-		// being off. The reason is in DETAIL, which Error() leaves out.
+		// Not proof of a standby: a promoted server replaying WAL after a
+		// crash answers the same. The reason is in DETAIL, which Error()
+		// leaves out.
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgstate.IsHotStandbyOff(pgErr.Detail) {
-			return true, nil
+			return false, pgstate.ErrHotStandbyOff
 		}
 		return inRecovery, err
 	}
