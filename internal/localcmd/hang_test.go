@@ -37,3 +37,19 @@ func TestTimeoutReturnsWhileAChildHoldsTheOutput(t *testing.T) {
 		t.Errorf("returned after %v: the child's open pipe blocked Wait", took)
 	}
 }
+
+// A stopped sync must take rsync's receiver process and git's lock files
+// with it, which they only do when asked to terminate rather than killed.
+func TestCancelTerminatesInsteadOfKilling(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "terminated")
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	_, err := RunWith(ctx, nil, "sh", []string{"-c",
+		"trap 'touch " + marker + "; exit 1' TERM; while :; do sleep 0.05; done"}, nil)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the command was not sent SIGTERM: %v", err)
+	}
+}

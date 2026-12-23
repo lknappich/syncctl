@@ -10,8 +10,8 @@ that runs last because it stops `gl-a`. `adopt-as-secondary` comes in a later
 change.
 
 The drill is limited by `gl-b` running only PostgreSQL and sshd. It proves the
-promotion, a write on the promoted database, and a re-run with and without
-`--resume`. It does not prove that Puma and Sidekiq stop on a site where they
+promotion, a write on the promoted database, that `sync` refuses the promoted
+site, and a re-run with and without `--resume`. It does not prove that Puma and Sidekiq stop on a site where they
 run, that a full GitLab starts after the promotion, or that the registry works.
 
 ## Layout
