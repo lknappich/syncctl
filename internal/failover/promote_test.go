@@ -25,6 +25,10 @@ type fakeSites struct {
 	recoverySQL int // state queries pg_ctl promote stays in recovery for; -1 means forever
 	promoting   bool
 
+	// The old primary's answer to the state query; empty means that its
+	// PostgreSQL is stopped.
+	oldPrimary string
+
 	// Installed GitLab version per host, and PostgreSQL version per
 	// database host; unset means the same on both sites.
 	gitlab, postgres map[string]string
@@ -55,6 +59,15 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 			return []byte("db_key_base: " + v + "\n"), nil
 		}
 		return []byte("db_key_base: samekey\n"), nil
+	case strings.Contains(cmd, "pg_is_in_recovery") && host != "s.example:22":
+		if f.oldPrimary == "" {
+			return []byte("psql: error: connection to server on socket \"/var/opt/gitlab/postgresql/.s.PGSQL.5432\" failed: " +
+				"No such file or directory\n\tIs the server running locally and accepting connections on that socket?"), errors.New("exit status 2")
+		}
+		if f.oldPrimary == "standby" || len(f.oldPrimary) == 8 {
+			return []byte(f.oldPrimary), nil
+		}
+		return []byte(f.oldPrimary), errors.New("exit status 2")
 	case strings.Contains(cmd, "pg_is_in_recovery"):
 		if f.promoting && f.recoverySQL >= 0 {
 			if f.recoverySQL == 0 {
