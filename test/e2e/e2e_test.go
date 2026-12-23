@@ -282,6 +282,21 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	// Both sites got the same gitlab-secrets.json, so the keys are equal
+	// however this GitLab version writes them.
+	step("dbkey_parity", false, func(t *testing.T) {
+		out, _ := syncctl(ctx, "syncctl", "doctor")
+		if checkPassed(out, "dbkey:parity:gl-b") {
+			return
+		}
+		for _, c := range []string{primary, secondary} {
+			shape, _ := dexec(ctx, c, "", nil, "sh", "-c",
+				"grep -n -B1 -A4 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml | sed -E 's/[0-9A-Za-z]{20,}/<redacted>/g'")
+			t.Logf("%s secrets.yml:\n%s", c, shape)
+		}
+		t.Fatalf("doctor check dbkey:parity:gl-b did not pass:\n%s", out)
+	})
+
 	step("sync_runs", true, func(t *testing.T) {
 		out, err := syncctl(ctx, "syncctl", "sync")
 		t.Logf("sync:\n%s", out)

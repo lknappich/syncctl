@@ -2,6 +2,8 @@ package dbkey
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -144,7 +146,7 @@ func TestFetchKeyYAMLFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetchKey: %v", err)
 	}
-	if key != "yamlkey456" {
+	if !slices.Equal(key, []string{"yamlkey456"}) {
 		t.Errorf("got %q, want yamlkey456", key)
 	}
 }
@@ -166,7 +168,7 @@ func TestTryFetchKeyWithoutSudo(t *testing.T) {
 	if len(m.calls) != 1 {
 		t.Fatalf("calls = %d", len(m.calls))
 	}
-	if strings.Contains(m.calls[0].cmd, "sudo grep 'db_key_base'") {
+	if strings.Contains(m.calls[0].cmd, "sudo grep") {
 		t.Errorf("withoutSudo should not have leading sudo grep: %q", m.calls[0].cmd)
 	}
 }
@@ -211,4 +213,64 @@ func (m *mockRunner) Output(ctx context.Context, host, cmd string) ([]byte, erro
 
 func (m *fallbackRunner) Output(ctx context.Context, host, cmd string) ([]byte, error) {
 	return m.CombinedOutput(ctx, host, cmd)
+}
+
+const (
+	secretsYMLSingle = "  db_key_base: keyA\n  secret_key_base: other1\n"
+	// GitLab 19.7 writes a list: every key decrypts, the last one encrypts.
+	secretsYMLList = "  db_key_base:\n  - keyA\n  secret_key_base: other2\n  otp_key_base: other3\n"
+)
+
+func TestCheckReadsKeyLists(t *testing.T) {
+	list := func(keys ...string) string {
+		return "  db_key_base:\n  - " + strings.Join(keys, "\n  - ") + "\n  secret_key_base: other\n"
+	}
+	for _, tc := range []struct {
+		name               string
+		primary, secondary string
+		mismatch           bool
+	}{
+		{"same list", secretsYMLList, secretsYMLList, false},
+		{"one key as list and as value", secretsYMLList, secretsYMLSingle, false},
+		{"quoted entry", list(`"keyA"`), secretsYMLSingle, false},
+		{"same rotated keys", list("keyA", "keyB"), list("keyA", "keyB"), false},
+		{"different single entry", list("keyA"), list("keyB"), true},
+		{"key missing on the secondary", list("keyA", "keyB"), list("keyA"), true},
+		{"other key encrypts", list("keyA", "keyB"), list("keyB", "keyA"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckWithRunner(t.Context(), "p:22", "s:22", &mockRunner{perHost: map[string][]byte{
+				"p:22": []byte(tc.primary), "s:22": []byte(tc.secondary),
+			}})
+			if got := errors.Is(err, ErrKeyMismatch); got != tc.mismatch || (err != nil && !got) {
+				t.Errorf("err = %v, want mismatch %v", err, tc.mismatch)
+			}
+		})
+	}
+}
+
+// Keys that were not all read must not count as equal, and an error must not
+// show what was read.
+func TestCheckRefusesKeysItCannotReadCompletely(t *testing.T) {
+	for name, out := range map[string]string{
+		"empty list":       "  db_key_base:\n  secret_key_base: S3CRET\n",
+		"empty value":      "  db_key_base: ''\n  secret_key_base: S3CRET\n",
+		"null":             "  db_key_base: null\n  secret_key_base: S3CRET\n",
+		"nested":           "  db_key_base:\n  - a: S3CRET\n",
+		"broken quoting":   "  db_key_base: \"S3CRET\n",
+		"cut off by grep":  "  db_key_base:\n" + strings.Repeat("  - S3CRET\n", keyContextLines),
+		"empty list entry": "  db_key_base:\n  - S3CRET\n  - ''\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckWithRunner(t.Context(), "p:22", "s:22", &mockRunner{perHost: map[string][]byte{
+				"p:22": []byte(out), "s:22": []byte(out),
+			}})
+			if err == nil || errors.Is(err, ErrKeyMismatch) {
+				t.Fatalf("err = %v, want an error other than a mismatch", err)
+			}
+			if strings.Contains(err.Error(), "S3CRET") {
+				t.Errorf("error shows key material: %v", err)
+			}
+		})
+	}
 }
