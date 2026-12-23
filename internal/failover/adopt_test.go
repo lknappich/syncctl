@@ -166,3 +166,21 @@ func TestPassfileLineEscapesSeparators(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+// libpq ignores a passfile that others can read, and pg_basebackup without
+// -w then asks for the password again and again, forever. A umask does not
+// help: PAM may set another one for the command behind sudo.
+func TestAdoptStagesAPrivatePassfileAndNeverPrompts(t *testing.T) {
+	create, write, ok := strings.Cut(stagePassfileCmd, " && ")
+	if !ok || create != "sudo -u gitlab-psql install -m 600 /dev/null "+remotePassfile ||
+		!strings.HasPrefix(write, "sudo -u gitlab-psql tee "+remotePassfile) {
+		t.Errorf("command = %q, want the file private before the password is in it", stagePassfileCmd)
+	}
+	f := &fakeSites{timeline: 2}
+	if err := drillController(f).AdoptAsSecondary(context.Background(), "p.example:22", "s"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(f.cmds, "\n"), "/pg_basebackup -w ") {
+		t.Errorf("commands: %q", f.cmds)
+	}
+}

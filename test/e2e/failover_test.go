@@ -129,7 +129,7 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 // promoted site. It runs after failoverDrill.
 func roleSwap(t *testing.T, ctx context.Context, step func(string, bool, func(*testing.T))) {
 	adopt := func() (string, error) {
-		ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
 		return syncctl(ctx, "syncctl", "adopt-as-secondary", "--new-primary", secondary, "--wipe-pgdata")
 	}
@@ -176,6 +176,9 @@ func roleSwap(t *testing.T, ctx context.Context, step func(string, bool, func(*t
 		t.Logf("adopt-as-secondary:\n%s", out)
 		if err != nil {
 			t.Fatalf("adopt-as-secondary: %v", err)
+		}
+		if mode := mustExec(t, ctx, primary, "", "stat", "-c", "%a %U", pgSocketDir+"/.syncctl-pgpass"); strings.TrimSpace(mode) != "600 gitlab-psql" {
+			t.Errorf("passfile is %q, want 600 gitlab-psql", mode)
 		}
 		waitForRow(t, "1")
 	})

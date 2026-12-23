@@ -581,7 +581,8 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 		{"pg_basebackup from new primary", func(ctx context.Context) error {
 			err := c.sshSecondary(ctx, oldPrimarySSH,
 				fmt.Sprintf("sudo -u gitlab-psql PGPASSFILE=%s "+
-					"/opt/gitlab/embedded/bin/pg_basebackup "+
+					// Without -w it asks for a missing password forever.
+					"/opt/gitlab/embedded/bin/pg_basebackup -w "+
 					"-h %s -p %d -U %s -D %s -X stream -c fast -R -P",
 					shellquote.Quote(remotePassfile),
 					shellquote.Quote(newPrimary.Postgres.Host),
@@ -766,8 +767,12 @@ const (
 	// #nosec G101 -- a path on the remote host, not a credential. The
 	// password is written to this file over stdin at run time.
 	remotePassfile = "/var/opt/gitlab/postgresql/.syncctl-pgpass"
+	// The file is private before the password is in it. A umask would not do:
+	// PAM may set another one for the command behind sudo, and libpq ignores
+	// a passfile that others can read.
 	// #nosec G101 -- the password arrives on stdin.
-	stagePassfileCmd = "umask 077 && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
+	stagePassfileCmd = "sudo -u gitlab-psql install -m 600 /dev/null " + remotePassfile +
+		" && sudo -u gitlab-psql tee " + remotePassfile + " >/dev/null"
 )
 
 // checkRemotePGDataEmpty refuses to re-base onto a populated data
