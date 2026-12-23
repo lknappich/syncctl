@@ -334,3 +334,65 @@ func TestPreconditionFailureChangesNothing(t *testing.T) {
 		})
 	}
 }
+
+// hangingPrimary accepts the SSH connection and never answers, as a half-dead
+// host does.
+type hangingPrimary struct{ *fakeSites }
+
+func (h hangingPrimary) Output(ctx context.Context, host, cmd string) ([]byte, error) {
+	if host == "p.example:22" {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return h.fakeSites.Output(ctx, host, cmd)
+}
+
+func (h hangingPrimary) CombinedOutput(ctx context.Context, host, cmd string) ([]byte, error) {
+	return h.Output(ctx, host, cmd)
+}
+
+// A primary that hangs must not use up the time the promotion itself needs.
+func TestPromoteDoesNotWaitForeverForAHangingPrimary(t *testing.T) {
+	f := newStandby()
+	fc := drillController(f)
+	fc.remote = hangingPrimary{f}
+	fc.parityTimeout = 20 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := fc.Promote(ctx, "s"); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the hanging primary used up the whole deadline")
+	}
+	if f.inRecovery {
+		t.Fatal("not promoted")
+	}
+}
+
+// An unreachable primary must never block the failover it causes.
+func TestPromoteContinuesWhenThePrimaryIsUnreachable(t *testing.T) {
+	f := newStandby()
+	fc := drillController(f)
+	fc.cfg.Primary.SSHHost = "gone.example:22"
+	fc.remote = unreachable{f, "gone.example:22"}
+	if err := fc.Promote(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type unreachable struct {
+	*fakeSites
+	host string
+}
+
+func (u unreachable) Output(ctx context.Context, host, cmd string) ([]byte, error) {
+	if host == u.host {
+		return nil, errors.New("connect: no route to host")
+	}
+	return u.fakeSites.Output(ctx, host, cmd)
+}
+
+func (u unreachable) CombinedOutput(ctx context.Context, host, cmd string) ([]byte, error) {
+	return u.Output(ctx, host, cmd)
+}

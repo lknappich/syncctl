@@ -40,6 +40,9 @@ type Controller struct {
 	out           io.Writer
 	remote        sshexec.Runner
 
+	// How long a check may wait for the primary, which is usually dead.
+	parityTimeout time.Duration
+
 	// Bounds on waiting for PostgreSQL to leave recovery.
 	promoteTimeout time.Duration
 	promotePoll    time.Duration
@@ -74,6 +77,7 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 		client:        &http.Client{Timeout: 5 * time.Second},
 		out:           os.Stdout,
 
+		parityTimeout:  30 * time.Second,
 		promoteTimeout: 5 * time.Minute,
 		promotePoll:    2 * time.Second,
 	}
@@ -543,6 +547,8 @@ func (c *Controller) verifyDBKeyParity(secondary *config.SiteConfig) func(contex
 			log.Warn().Msg("db_key_base parity not verified: ssh_host is not configured for both sites")
 			return nil
 		}
+		ctx, cancel := context.WithTimeout(ctx, c.parityTimeout)
+		defer cancel()
 		err := dbkey.CheckWithRunner(ctx, c.cfg.Primary.SSHHost, secondary.SSHHost, c.remote)
 		if err == nil {
 			return nil
