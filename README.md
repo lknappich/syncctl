@@ -133,6 +133,9 @@ syncctl dbkey -c config.yaml
 syncctl serve -c config.yaml
 ```
 
+Before you upgrade GitLab on a replicated pair, read
+[`docs/upgrading-gitlab.md`](docs/upgrading-gitlab.md).
+
 ## Commands
 
 | Command | Description |
