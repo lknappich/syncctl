@@ -15,8 +15,8 @@ RestartSec=10s
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
-# NoNewPrivileges is deliberately unset: it would stop a local sudo,
-# which writing into git-owned repositories on this host may require.
+# NoNewPrivileges is deliberately unset: it would stop the local
+# "sudo -n rsync" that writes into git-owned directories on this host.
 
 [Install]
 WantedBy=multi-user.target

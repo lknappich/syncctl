@@ -34,6 +34,7 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
+| `sudo -n rsync` | secondary (local) | Write the pulled files with the primary's ownership (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
 | `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check (`internal/secretsparity`) |
 
@@ -50,7 +51,16 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
 syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
+syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
 ```
+
+The local `rsync` rule is effectively root access for the `syncctl`
+account: `rsync` can write any file and run any program it is given with
+`-e`, and a sudoers wildcard cannot restrict either. Protect that account
+accordingly. The `ssh` started by this `rsync` is returned to the invoking
+user with `setpriv`, so it keeps that user's keys and `known_hosts`; this
+needs no sudoers rule. The same `/usr/bin/rsync *` rule is what the
+primary needs for its side.
 
 The `cat` rule must be an exact-argument rule as shown. Never use a
 wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
