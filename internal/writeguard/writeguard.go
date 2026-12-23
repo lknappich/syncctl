@@ -20,9 +20,16 @@ import (
 // ErrRefused is wrapped by every reason for not writing.
 var ErrRefused = errors.New("not writing to this site")
 
-// State reports whether the PostgreSQL of the site being written to is
-// still in recovery.
+// State reports whether the PostgreSQL of a site is still in recovery.
 type State func(context.Context) (inRecovery bool, err error)
+
+// Replica is a configured secondary. The guarded writes go to the local disk
+// and syncctl does not know which replica that is, so all of them must be
+// standbys, whichever one a reconciler is configured for.
+type Replica struct {
+	Name  string
+	State State
+}
 
 // ProjectFetcher is the write a webhook triggers.
 type ProjectFetcher interface {
@@ -109,9 +116,9 @@ func (g *Gate) Open() {
 
 type guarded struct {
 	reconciler.Reconciler
-	gate  *Gate
-	state State
-	watch time.Duration
+	gate     *Gate
+	replicas []Replica
+	watch    time.Duration
 }
 
 type guardedFetcher struct {
@@ -119,14 +126,14 @@ type guardedFetcher struct {
 	fetcher ProjectFetcher
 }
 
-// Wrap returns rec guarded by gate and state. A rec that is also a
+// Wrap returns rec guarded by gate and the state of every replica. A rec that is also a
 // ProjectFetcher stays one, guarded the same way.
-func Wrap(rec reconciler.Reconciler, gate *Gate, state State) reconciler.Reconciler {
-	return wrap(rec, gate, state, watchInterval)
+func Wrap(rec reconciler.Reconciler, gate *Gate, replicas []Replica) reconciler.Reconciler {
+	return wrap(rec, gate, replicas, watchInterval)
 }
 
-func wrap(rec reconciler.Reconciler, gate *Gate, state State, watch time.Duration) reconciler.Reconciler {
-	g := guarded{Reconciler: rec, gate: gate, state: state, watch: watch}
+func wrap(rec reconciler.Reconciler, gate *Gate, replicas []Replica, watch time.Duration) reconciler.Reconciler {
+	g := guarded{Reconciler: rec, gate: gate, replicas: replicas, watch: watch}
 	if f, ok := rec.(ProjectFetcher); ok {
 		return &guardedFetcher{guarded: g, fetcher: f}
 	}
@@ -151,8 +158,8 @@ func (g *guardedFetcher) FetchProject(ctx context.Context, projectPath string) e
 	return fetchErr
 }
 
-// run calls write only while the site is a standby, and cancels it as soon
-// as that stops being certain.
+// run calls write only while every replica is a standby, and cancels it as
+// soon as that stops being certain.
 func (g *guarded) run(ctx context.Context, write func(context.Context)) (err error) {
 	defer func() {
 		refused := 0.0
@@ -169,47 +176,72 @@ func (g *guarded) run(ctx context.Context, write func(context.Context)) (err err
 		return err
 	}
 	defer leave()
-	if err := g.check(ctx); err != nil {
+	if err := g.checkAll(ctx); err != nil {
 		return err
 	}
 
 	ctx, stop := context.WithCancelCause(ctx)
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		ticker := time.NewTicker(g.watch)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := g.check(ctx); err != nil && ctx.Err() == nil {
-					stop(err)
+	var watchers sync.WaitGroup
+	// One watcher per replica: one that does not answer must not delay
+	// noticing that another was promoted.
+	for _, r := range g.replicas {
+		watchers.Go(func() {
+			ticker := time.NewTicker(g.watch)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := check(ctx, r); err != nil && ctx.Err() == nil {
+						stop(err)
+					}
 				}
 			}
-		}
-	}()
+		})
+	}
 	write(ctx)
 	stop(nil)
-	<-watched
+	watchers.Wait()
 	if cause := context.Cause(ctx); errors.Is(cause, ErrRefused) {
 		return cause
 	}
 	return nil
 }
 
-func (g *guarded) check(ctx context.Context) error {
+// checkAll asks all replicas at once, so that several unreachable ones do not
+// add up their timeouts, and returns the first reason not to write.
+func (g *guarded) checkAll(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan error, len(g.replicas))
+	for _, r := range g.replicas {
+		go func() { answers <- check(ctx, r) }()
+	}
+	for range g.replicas {
+		if err := <-answers; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// price tells the operator why a replica other than the local one matters.
+const price = "syncctl cannot tell which secondary is the local disk, so no git or file sync runs until every one is a standby"
+
+func check(ctx context.Context, r Replica) error {
 	ctx, cancel := context.WithTimeout(ctx, stateTimeout)
 	defer cancel()
-	inRecovery, err := g.state(ctx)
+	inRecovery, err := r.State(ctx)
 	switch {
 	case err != nil:
-		return fmt.Errorf("%w: cannot read whether its PostgreSQL is still a standby: %w; "+
-			"check that it is running and that secondaries[].postgres in the config connects to it", ErrRefused, err)
+		return fmt.Errorf("%w: cannot read whether PostgreSQL of secondary %s is still a standby: %w; "+
+			"check that it is running and that its secondaries[].postgres in the config connects to it (%s)",
+			ErrRefused, r.Name, err, price)
 	case !inRecovery:
-		return fmt.Errorf("%w: its PostgreSQL is not in recovery, so it was promoted or never was a replica; "+
-			"after a failover update the config to the new roles, otherwise run `syncctl pg setup`", ErrRefused)
+		return fmt.Errorf("%w: PostgreSQL of secondary %s is not in recovery, so it was promoted or never was a replica; "+
+			"after a failover update the config to the new roles, otherwise run `syncctl pg setup` (%s)",
+			ErrRefused, r.Name, price)
 	}
 	return nil
 }

@@ -353,9 +353,12 @@ func buildSiteReconcilers(ctx context.Context, cfg *config.Config, s *config.Sit
 	var recs []reconciler.Reconciler
 	site := metricSite(cfg, s)
 
-	// Every reconciler that writes to the site goes through guard.
-	state := standbyState(pgRec, s.Name)
-	guard := func(r reconciler.Reconciler) reconciler.Reconciler { return writeguard.Wrap(r, gate, state) }
+	// Every reconciler that writes to the local disk goes through guard.
+	replicas := make([]writeguard.Replica, len(cfg.Secondaries))
+	for i, sc := range cfg.Secondaries {
+		replicas[i] = writeguard.Replica{Name: sc.Name, State: standbyState(pgRec, sc.Name)}
+	}
+	guard := func(r reconciler.Reconciler) reconciler.Reconciler { return writeguard.Wrap(r, gate, replicas) }
 
 	// Git data sync.
 	switch cfg.Primary.Git.Mode {
