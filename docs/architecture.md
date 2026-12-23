@@ -139,7 +139,10 @@ runs: a sync already running continues for up to about two seconds after
 the promotion (up to about twelve if the promoted site's PostgreSQL stops
 answering instead). A promoted site is not protected if its
 `secondaries[].postgres` points at another server, or if the config of this
-`serve` does not list it at all. Stop `serve` before a manual failover.
+`serve` does not list it at all. A server restoring a backup to a point in
+time also answers true, like a standby. Stop `serve` before a manual failover
+and before restoring a database, and start it again only with the current
+roles in the config.
 
 ## What this is NOT
 
