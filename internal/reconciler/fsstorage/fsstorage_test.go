@@ -239,7 +239,7 @@ func TestReconcileUnprivilegedRunsLocalRsyncUnderSudo(t *testing.T) {
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
 		"--copy-as=git",
 		"-s",
-		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- ssh -o StrictHostKeyChecking=accept-new",
+		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
 		"--rsync-path", "sudo rsync",
 		"p:/uploads/", "/uploads/",
 	}
