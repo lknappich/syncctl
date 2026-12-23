@@ -256,6 +256,10 @@ To reverse (make the old primary a secondary again):
 ./bin/syncctl sla -c config.yaml
 ```
 
+## Upgrading GitLab
+
+See [Upgrading GitLab on a replicated pair](upgrading-gitlab.md).
+
 ## Troubleshooting
 
 ### `pg_basebackup` fails with "no matching host entry"
