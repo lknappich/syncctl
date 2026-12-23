@@ -38,6 +38,7 @@ type Controller struct {
 	resume        bool
 	wipePGData    bool
 	configPath    string
+	syncGate      SyncGate
 	client        *http.Client
 	out           io.Writer
 	remote        sshexec.Runner
@@ -136,6 +137,28 @@ func (c *Controller) command(subcommand string) string {
 		cmd += " -c " + shellquote.Quote(c.configPath)
 	}
 	return cmd
+}
+
+// SyncGate stops the writes of the reconcilers in this process.
+type SyncGate interface {
+	// Close returns once no write is running; none starts until Open.
+	Close(context.Context) error
+	Open()
+}
+
+// SetSyncGate makes a promotion stop syncing before it changes anything.
+func (c *Controller) SetSyncGate(g SyncGate) { c.syncGate = g }
+
+// How long a promotion waits for running syncs to end.
+const syncStopTimeout = 30 * time.Second
+
+func (c *Controller) stopSync(ctx context.Context) error {
+	if c.syncGate == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncStopTimeout)
+	defer cancel()
+	return c.syncGate.Close(ctx)
 }
 
 // Run starts the health-check loop. Blocks until ctx is cancelled.
@@ -339,6 +362,9 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 				return fmt.Errorf("step %q: %w\nPostgreSQL may already be promoted. Fix the cause, then continue with: %s",
 					step.name, err, c.resumeCommand(secondaryName))
 			}
+			if c.syncGate != nil {
+				c.syncGate.Open()
+			}
 			return fmt.Errorf("step %q: %w", step.name, err)
 		}
 	}
@@ -411,6 +437,9 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 		{"stop application services on secondary", func(ctx context.Context) error {
 			st, err := c.secondaryState(ctx, secondary)
 			if err != nil || !st.InRecovery {
+				return err
+			}
+			if err := c.stopSync(ctx); err != nil {
 				return err
 			}
 			if err := c.recheckPrimary(ctx); err != nil {

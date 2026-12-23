@@ -222,6 +222,7 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 			// Failover controller (optional).
 			if cfg.Sync.FailoverEnabled && cfg.Failover != nil {
 				fc := newFailoverController(cfg, g)
+				fc.SetSyncGate(gate)
 				go func() { fc.Run(ctx); errCh <- nil }()
 			}
 
