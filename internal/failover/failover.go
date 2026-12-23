@@ -38,6 +38,7 @@ type Controller struct {
 	resume        bool
 	wipePGData    bool
 	configPath    string
+	syncGate      SyncGate
 	client        *http.Client
 	out           io.Writer
 	remote        sshexec.Runner
@@ -136,6 +137,28 @@ func (c *Controller) command(subcommand string) string {
 		cmd += " -c " + shellquote.Quote(c.configPath)
 	}
 	return cmd
+}
+
+// SyncGate stops the writes of the reconcilers in this process.
+type SyncGate interface {
+	// Close returns once no write is running; none starts until Open.
+	Close(context.Context) error
+	Open()
+}
+
+// SetSyncGate makes a promotion stop syncing before it changes anything.
+func (c *Controller) SetSyncGate(g SyncGate) { c.syncGate = g }
+
+// How long a promotion waits for running syncs to end.
+const syncStopTimeout = 30 * time.Second
+
+func (c *Controller) stopSync(ctx context.Context) error {
+	if c.syncGate == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncStopTimeout)
+	defer cancel()
+	return c.syncGate.Close(ctx)
 }
 
 // Run starts the health-check loop. Blocks until ctx is cancelled.
@@ -339,6 +362,9 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 				return fmt.Errorf("step %q: %w\nPostgreSQL may already be promoted. Fix the cause, then continue with: %s",
 					step.name, err, c.resumeCommand(secondaryName))
 			}
+			if c.syncGate != nil {
+				c.syncGate.Open()
+			}
 			return fmt.Errorf("step %q: %w", step.name, err)
 		}
 	}
@@ -367,7 +393,8 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	w := c.out
 	_, _ = fmt.Fprintln(w, "\n=== POST-FAILOVER RUNBOOK ===")
 	_, _ = fmt.Fprintf(w, "1. Stop `syncctl serve` wherever it runs, and keep it stopped until the config has the new roles. "+
-		"It still syncs from %s, so it would copy old data over the new primary. "+
+		"It is still configured to sync from %s. syncctl refuses to write to a site that is not a standby, "+
+		"but only stopping it rules out copying old data over the new primary. "+
 		"Swap the roles in the config after step 5, which needs the old roles\n", c.cfg.Primary.Name)
 	_, _ = fmt.Fprintln(w, "2. Update DNS to point to the new primary:", promoted.ExternalURL)
 	_, _ = fmt.Fprintln(w, "3. Re-point CI runners to the new primary coordinator URL")
@@ -411,6 +438,9 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 		{"stop application services on secondary", func(ctx context.Context) error {
 			st, err := c.secondaryState(ctx, secondary)
 			if err != nil || !st.InRecovery {
+				return err
+			}
+			if err := c.stopSync(ctx); err != nil {
 				return err
 			}
 			if err := c.recheckPrimary(ctx); err != nil {

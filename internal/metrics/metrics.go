@@ -54,6 +54,15 @@ var (
 		},
 		[]string{"component"},
 	)
+
+	SyncRefused = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "syncctl",
+			Name:      "sync_refused",
+			Help:      "1 while a component refuses to write because its site is not a confirmed standby.",
+		},
+		[]string{"component"},
+	)
 )
 
 // Register registers all collectors on the provided registerer.
@@ -69,6 +78,7 @@ func Register(reg prometheus.Registerer) error {
 		SyncDurationSeconds,
 		DriftTotal,
 		LastSyncTimestamp,
+		SyncRefused,
 	} {
 		if err := reg.Register(c); err != nil {
 			var already prometheus.AlreadyRegisteredError

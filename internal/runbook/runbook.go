@@ -112,8 +112,9 @@ After promoting that site, set ` + "`'enabled' => false`" + ` and reconfigure ag
 ### Post-failover checklist
 
 1. Stop ` + "`syncctl serve`" + ` wherever it runs, and keep it stopped until the
-   config has the new roles. It still syncs from {{.Primary.Name}}, so it would
-   copy old data over the new primary. Swap the roles in the config after
+   config has the new roles. It is still configured to sync from
+   {{.Primary.Name}}. syncctl refuses to write to a site that is not a standby,
+   but only stopping it rules out copying old data over the new primary. Swap the roles in the config after
    adopt-as-secondary (section 2), which needs the old roles.
 2. Update DNS to point the primary hostname to the new primary's IP.
 3. Re-point CI runners: update ` + "`config.toml`" + ` ` + "`url`" + ` to the new primary.
