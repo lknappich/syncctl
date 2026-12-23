@@ -74,6 +74,7 @@ expect_success "unit runs the binary the script installs" grep -qx "ExecStart=$B
 expect_success "unit reads the env file the script writes" grep -qx "EnvironmentFile=$ENV_FILE" "$repo/deploy/syncctl.service"
 expect_success "unit runs as the user the script creates" grep -qx "User=$SVC_USER" "$repo/deploy/syncctl.service"
 
+# shellcheck disable=SC2016 # the characters must stay literal
 weird='p@ss w$rd"#'"'"'\`x`'
 cat >"$work/cfg.yaml" <<'YAML'
 primary:
@@ -140,6 +141,7 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	sudo install -m 0600 -o root -g root "$work/env-root" "$ENV_FILE"
 	expect_success "systemd reads a tricky secret unchanged" \
 		test "$(sudo systemd-run --quiet --pipe --wait -p EnvironmentFile="$ENV_FILE" printenv WEIRD)" = "$weird"
+	# shellcheck disable=SC2024 # the output file belongs to the calling user
 	sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" </dev/null >"$work/configured.out" 2>&1 || true
 	expect_success "configured run validates the config" grep -q 'configuration is valid' "$work/configured.out"
 	expect_failure "failing doctor without a terminal does not start the service" systemctl is-active --quiet syncctl
