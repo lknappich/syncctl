@@ -106,6 +106,18 @@ because that deletes the secondary's data directory; it tells you when
 to. Run it again to update; `--version vX.Y.Z` picks a release and
 `--archive FILE` installs offline.
 
+A failed update leaves you on the old version:
+
+- The new binary checks your config before it is installed. If it rejects
+  it, nothing changes and the script shows why.
+- After the restart the service must stay up for 20 seconds. Otherwise the
+  script restores the previous binary and unit, restarts them, shows the
+  log of the failed start and exits with an error.
+- A service you had stopped is updated but not started.
+
+The previous versions stay at `/usr/local/bin/syncctl.prev` and
+`/etc/systemd/system/syncctl.service.prev`.
+
 ### Manual setup
 
 ```sh
