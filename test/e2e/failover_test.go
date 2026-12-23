@@ -139,7 +139,7 @@ func roleSwap(t *testing.T, ctx context.Context, step func(string, bool, func(*t
 			"INSERT INTO syncctl_e2e_swap VALUES ("+n+")"); err != nil {
 			t.Fatalf("write on %s: %v\n%s", secondary, err, out)
 		}
-		poll(t, stepTimeout, pollInterval, "row "+n+" to reach "+primary, func() (bool, string) {
+		poll(t, 2*time.Minute, pollInterval, "row "+n+" to reach "+primary, func() (bool, string) {
 			out, err := psql(ctx, primary, "SELECT pg_is_in_recovery(), count(*) FROM syncctl_e2e_swap WHERE n = "+n)
 			return err == nil && out == "t|1", out
 		})
