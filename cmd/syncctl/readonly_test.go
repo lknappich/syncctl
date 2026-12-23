@@ -54,8 +54,9 @@ func TestEnableReadOnlySkipsAPromotedSecondary(t *testing.T) {
 		{Name: "standby", SSHHost: "a:22"},
 		{Name: "promoted", SSHHost: "b:22"},
 		{Name: "unknown", SSHHost: "c:22"},
+		{Name: "promoted, then pg_upgrade", SSHHost: "d:22"}, // which resets the timeline
 	}}
-	r := &stateRunner{states: map[string]string{"a:22": "standby", "b:22": "00000002"}}
+	r := &stateRunner{states: map[string]string{"a:22": "standby", "b:22": "00000002", "d:22": "00000001"}}
 	shortStateRetry(t)
 	if err := enableReadOnly(context.Background(), cfg, false, r); err != nil {
 		t.Fatal(err)
