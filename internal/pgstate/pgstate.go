@@ -21,14 +21,15 @@ type State struct {
 	Timeline uint32
 }
 
-// hotStandbyOffDetail is PostgreSQL's DETAIL line for a standby that
-// accepts no connections because hot_standby is off.
+// hotStandbyOffDetail is PostgreSQL's DETAIL line for a server in recovery
+// that accepts no connections because hot_standby is off. A standby sends it
+// all the time, a primary while it replays WAL after a crash.
 const hotStandbyOffDetail = "Hot standby mode is disabled"
 
-// ErrHotStandbyOff says why the state of such a standby cannot be read,
+// ErrHotStandbyOff says why the state of such a server cannot be read,
 // and how to get there: the restart keeps the data and needs no primary.
-var ErrHotStandbyOff = errors.New("it is a standby with hot_standby off, which rejects all connections: " +
-	"set postgresql['hot_standby'] = \"on\" in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` " +
+var ErrHotStandbyOff = errors.New("it is in recovery with hot_standby off and rejects all connections, " +
+	"so it may be a standby or a primary recovering from a crash: set postgresql['hot_standby'] = \"on\" in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` " +
 	"and `sudo gitlab-ctl restart postgresql`, then try again")
 
 // IsHotStandbyOff reports whether a PostgreSQL message is that rejection.

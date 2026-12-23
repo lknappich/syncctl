@@ -121,8 +121,9 @@ webhook triggers it) write to the local disk. `syncctl` does not know which
 `secondaries[]` entry is the local host, so they run only while the
 PostgreSQL of **every** configured secondary answers
 `SELECT pg_is_in_recovery()` with true, over its `secondaries[].postgres`
-connection. A standby that rejects connections because `hot_standby` is off
-counts as a standby. If one answers false, or cannot be asked, the sync of
+connection. That needs `postgresql['hot_standby'] = "on"` on every secondary:
+with `off` a standby rejects all connections, exactly like a promoted server
+recovering from a crash. If one answers false, or cannot be asked, the sync of
 all entries is refused, reported as not OK and counted in
 `syncctl_sync_refused{component}`; the message names the secondary.
 

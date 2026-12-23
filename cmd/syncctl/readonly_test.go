@@ -89,14 +89,15 @@ func TestEnableReadOnlyRetriesAStateQueryThatFails(t *testing.T) {
 	}
 }
 
-// Only a server in recovery rejects connections for hot_standby.
-func TestEnableReadOnlyTreatsHotStandbyOffAsAStandby(t *testing.T) {
+// The promoted site answers like this while it recovers from a crash.
+func TestEnableReadOnlyLeavesASiteWithHotStandbyOffAlone(t *testing.T) {
+	shortStateRetry(t)
 	cfg := &config.Config{Secondaries: []config.SiteConfig{{Name: "s", SSHHost: "a:22"}}}
 	r := &stateRunner{diag: "DETAIL:  Hot standby mode is disabled."}
 	if err := enableReadOnly(context.Background(), cfg, false, r); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"a:22"}; !slices.Equal(r.stops, want) || r.queries["a:22"] != 1 {
-		t.Fatalf("stopped on %q after %d queries", r.stops, r.queries["a:22"])
+	if len(r.stops) != 0 || r.queries["a:22"] < 2 {
+		t.Fatalf("stopped on %q after %d queries, want none after retries", r.stops, r.queries["a:22"])
 	}
 }

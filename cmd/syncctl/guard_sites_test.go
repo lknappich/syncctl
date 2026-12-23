@@ -129,11 +129,12 @@ func rejectingStandby(t *testing.T, detail string) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// Only a server in recovery rejects connections for hot_standby being off.
-func TestStandbyWithHotStandbyOffCountsAsStandby(t *testing.T) {
-	for detail, standby := range map[string]bool{
-		"Hot standby mode is disabled.":                       true,
-		"Consistent recovery state has not been yet reached.": false,
+// A primary replaying WAL after a crash rejects connections with the same
+// words as a standby with hot_standby off, so they prove nothing.
+func TestRejectedConnectionIsNotTakenForAStandby(t *testing.T) {
+	for detail, hint := range map[string]string{
+		"Hot standby mode is disabled.":                       "postgresql['hot_standby'] = \"on\"",
+		"Consistent recovery state has not been yet reached.": "not accepting connections",
 	} {
 		cfg := replicaConfig("rsync", rejectingStandby(t, detail))
 		cfg.Primary.Postgres = cfg.Secondaries[0].Postgres
@@ -143,8 +144,8 @@ func TestStandbyWithHotStandbyOffCountsAsStandby(t *testing.T) {
 		}
 		defer pgRec.Close()
 		inRecovery, err := standbyState(pgRec, "s1")(t.Context())
-		if got := err == nil && inRecovery; got != standby {
-			t.Errorf("%q: inRecovery=%t err=%v, want standby=%t", detail, inRecovery, err, standby)
+		if inRecovery || err == nil || !strings.Contains(err.Error(), hint) {
+			t.Errorf("%q: inRecovery=%t err=%v, want an error with %q", detail, inRecovery, err, hint)
 		}
 	}
 }
