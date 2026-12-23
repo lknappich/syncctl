@@ -59,6 +59,19 @@ write any file and run any program it is given with `-e`, and a sudoers
 wildcard cannot restrict either. Protect that account accordingly. The
 same `/usr/bin/rsync *` rule is what the primary needs for its side.
 
+The `cat` rule must be an exact-argument rule as shown. Never use a
+wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
+read any file on the host as root. The command runs as `sudo -n`, so a
+missing sudoers rule fails immediately instead of waiting for a password.
+
+The secrets parity check transfers the full plaintext
+`gitlab-secrets.json` over SSH from each host and holds it in `syncctl`
+process memory while it is parsed (like the db_key_base check below). It
+is never written to disk, logged, or printed; only per-key digests under
+a random per-run HMAC key are compared and only key paths are reported.
+Memory wiping is best effort: Go strings and decoder internals cannot be
+zeroed.
+
 ### What the local rsync runs as
 
 The `git` account on the secondary gets no sudo rights, but it can write
