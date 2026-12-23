@@ -32,8 +32,8 @@ func Enable(ctx context.Context, sshHost string, dryRun bool) error {
 	return EnableWithConfig(ctx, sshHost, dryRun, sshexec.Default)
 }
 
-// EnableWithConfig is like Enable but uses the provided SSH config.
-func EnableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Config) error {
+// EnableWithConfig is like Enable but runs through sshCfg.
+func EnableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner) error {
 	for _, cmd := range []string{
 		"sudo gitlab-ctl deploy-registry-readonly start",
 		"sudo gitlab-ctl sidekiq pause",
@@ -51,8 +51,8 @@ func Disable(ctx context.Context, sshHost string, dryRun bool) error {
 	return DisableWithConfig(ctx, sshHost, dryRun, sshexec.Default)
 }
 
-// DisableWithConfig is like Disable but uses the provided SSH config.
-func DisableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Config) error {
+// DisableWithConfig is like Disable but runs through sshCfg.
+func DisableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner) error {
 	for _, cmd := range []string{
 		"sudo gitlab-ctl deploy-registry-readonly stop",
 		"sudo gitlab-ctl sidekiq resume",
@@ -64,7 +64,7 @@ func DisableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg 
 	return nil
 }
 
-func runSSH(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Config, cmd string) error {
+func runSSH(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner, cmd string) error {
 	if err := sshexec.CheckHost(sshHost); err != nil {
 		return err
 	}

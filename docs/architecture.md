@@ -95,9 +95,10 @@ sweep interval, with debouncing to coalesce push bursts.
 
 Human-gated by default. The failover controller monitors primary health
 via HTTP checks. After 3 consecutive failures (configurable quorum), the
-primary is declared down. Promotion runs the sequence: stop services →
-`pg_ctl promote` → disable read-only → start services → verify
-`db_key_base` parity.
+primary is declared down. Promotion runs the sequence: verify primary
+down → verify `db_key_base` parity → stop Puma and Sidekiq (PostgreSQL
+keeps running) → `pg_ctl promote` → wait until
+`pg_is_in_recovery()` is false → disable read-only → start services.
 
 Auto-failover is opt-in and dangerous.
 

@@ -17,6 +17,7 @@ import (
 
 	"github.com/lknappich/syncctl/internal/config"
 	"github.com/lknappich/syncctl/internal/dbkey"
+	"github.com/lknappich/syncctl/internal/pgstate"
 	"github.com/lknappich/syncctl/internal/readonly"
 	"github.com/lknappich/syncctl/internal/shellquote"
 	"github.com/lknappich/syncctl/internal/sshexec"
@@ -36,6 +37,11 @@ type Controller struct {
 	wipePGData    bool
 	client        *http.Client
 	out           io.Writer
+	remote        sshexec.Runner
+
+	// Bounds on waiting for PostgreSQL to leave recovery.
+	promoteTimeout time.Duration
+	promotePoll    time.Duration
 
 	// Replaced in tests to drive the health-check loop without HTTP or SSH.
 	healthFailures func(context.Context) int
@@ -66,7 +72,11 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 		dryRun:        dryRun,
 		client:        &http.Client{Timeout: 5 * time.Second},
 		out:           os.Stdout,
+
+		promoteTimeout: 5 * time.Minute,
+		promotePoll:    2 * time.Second,
 	}
+	fc.remote = fc.sshCfg
 	fc.healthFailures = fc.countHealthFailures
 	fc.promote = fc.Promote
 	if cfg.Failover != nil {
@@ -249,11 +259,10 @@ func (c *Controller) IsPrimaryDown() bool { return c.primaryDown.Load() }
 // Promote orchestrates the secondary promotion sequence.
 // Steps:
 //  1. Verify primary is down (if not auto, warn).
-//  2. Stop GitLab services on secondary.
-//  3. pg_ctl promote on secondary PG.
-//  4. Make secondary's object storage writable.
-//  5. Restart GitLab on secondary.
-//  6. Disable read-only mode.
+//  2. Stop Puma and Sidekiq on the secondary; PostgreSQL keeps running.
+//  3. pg_ctl promote, then wait until PostgreSQL has left recovery.
+//  4. Disable read-only mode.
+//  5. Start GitLab on secondary.
 //  7. Print runbook for re-pointing runners.
 func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 	secondary, err := c.findSecondary(secondaryName)
@@ -327,20 +336,53 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 	return []promotionStep{
 		{"verify primary down", c.verifyPrimaryDown},
 		{"verify db_key_base parity", c.verifyDBKeyParity(secondary)},
-		{"stop gitlab services on secondary", func(ctx context.Context) error {
-			return c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl stop")
+		{"stop application services on secondary", func(ctx context.Context) error {
+			for _, svc := range []string{"puma", "sidekiq"} {
+				if err := c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl stop "+svc); err != nil {
+					return err
+				}
+			}
+			return nil
 		}},
 		{"promote postgres", func(ctx context.Context) error {
-			return c.sshSecondary(ctx, secondary.SSHHost,
-				"sudo -u gitlab-psql /opt/gitlab/embedded/bin/pg_ctl promote "+
-					"-D "+shellquote.Quote(remotePGData))
+			return c.promotePostgres(ctx, secondary)
 		}},
 		{"disable read-only mode", func(ctx context.Context) error {
-			return readonly.DisableWithConfig(ctx, secondary.SSHHost, c.dryRun, c.sshCfg)
+			return readonly.DisableWithConfig(ctx, secondary.SSHHost, c.dryRun, c.remote)
 		}},
 		{"start gitlab services on secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl start")
 		}},
+	}
+}
+
+// promotePostgres promotes the standby and returns only once the server
+// accepts writes. -W leaves the waiting to us: pg_ctl's own wait exits
+// nonzero after 60s although the promotion may still be replaying WAL.
+func (c *Controller) promotePostgres(ctx context.Context, secondary *config.SiteConfig) error {
+	if err := c.sshSecondary(ctx, secondary.SSHHost,
+		"sudo -u gitlab-psql /opt/gitlab/embedded/bin/pg_ctl promote -W -D "+
+			shellquote.Quote(remotePGData)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.promoteTimeout)
+	defer cancel()
+	for {
+		st, err := pgstate.Query(ctx, c.remote, secondary.SSHHost, secondary.Postgres.Port)
+		if err == nil && !st.InRecovery {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			cause := ctx.Err()
+			if err != nil {
+				cause = err
+			}
+			return fmt.Errorf("PostgreSQL on %s did not leave recovery within %s (%w); "+
+				"the promotion may still be in progress: check the PostgreSQL log and re-run `syncctl failover`",
+				secondary.SSHHost, c.promoteTimeout, cause)
+		case <-time.After(c.promotePoll):
+		}
 	}
 }
 
@@ -388,7 +430,7 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 					shellquote.Quote(remotePGData)))
 		}},
 		{"enable read-only mode on old primary", func(ctx context.Context) error {
-			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.sshCfg)
+			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.remote)
 		}},
 		{"start gitlab on old primary as secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, oldPrimarySSH, "sudo gitlab-ctl start")
@@ -430,7 +472,7 @@ func (c *Controller) verifyDBKeyParity(secondary *config.SiteConfig) func(contex
 			log.Warn().Msg("db_key_base parity not verified: ssh_host is not configured for both sites")
 			return nil
 		}
-		err := dbkey.CheckWithConfig(ctx, c.cfg.Primary.SSHHost, secondary.SSHHost, c.sshCfg)
+		err := dbkey.CheckWithRunner(ctx, c.cfg.Primary.SSHHost, secondary.SSHHost, c.remote)
 		if err == nil {
 			return nil
 		}
@@ -487,7 +529,7 @@ func (c *Controller) checkRemotePGDataEmpty(ctx context.Context, sshHost string)
 			fmt.Sprintf("sudo rm -rf -- %s && sudo -u gitlab-psql mkdir -p %s",
 				shellquote.Quote(remotePGData), shellquote.Quote(remotePGData)))
 	}
-	out, err := c.sshCfg.CombinedOutput(ctx, sshHost,
+	out, err := c.remote.CombinedOutput(ctx, sshHost,
 		fmt.Sprintf("sudo ls -A %s 2>/dev/null | head -1", shellquote.Quote(remotePGData)))
 	if err != nil {
 		return fmt.Errorf("inspect %s on %s: %w: %s", remotePGData, sshHost, err, string(out))
@@ -525,7 +567,7 @@ func (c *Controller) removeRemotePassfile(ctx context.Context, sshHost string) e
 	if c.dryRun {
 		return nil
 	}
-	_, err := c.sshCfg.CombinedOutput(ctx, sshHost,
+	_, err := c.remote.CombinedOutput(ctx, sshHost,
 		fmt.Sprintf("sudo rm -f -- %s", shellquote.Quote(remotePassfile)))
 	return err
 }
@@ -534,7 +576,7 @@ func (c *Controller) sshSecondary(ctx context.Context, sshHost, command string) 
 	if err := sshexec.CheckHost(sshHost); err != nil {
 		return err
 	}
-	out, err := c.sshCfg.CombinedOutput(ctx, sshHost, command)
+	out, err := c.remote.CombinedOutput(ctx, sshHost, command)
 	if err != nil {
 		return fmt.Errorf("ssh %s: %w: %s", sshHost, err, string(out))
 	}
