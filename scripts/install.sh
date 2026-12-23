@@ -16,6 +16,7 @@ UNIT=/etc/systemd/system/syncctl.service
 ETC_DIR=/etc/syncctl
 CONFIG=$ETC_DIR/config.yaml
 ENV_FILE=$ETC_DIR/syncctl.env
+KNOWN_HOSTS=$ETC_DIR/known_hosts
 SVC_USER=syncctl
 SVC_HOME=/var/lib/syncctl
 TMP=""
@@ -133,6 +134,173 @@ ensure_user() {
 	install -d -m 0750 -o root -g "$SVC_USER" "$ETC_DIR"
 }
 
+has_tty() {
+	{ : </dev/tty; } 2>/dev/null
+}
+
+ask_yes() {
+	local answer
+	has_tty || return 1
+	printf '%s [y/N] ' "$1" >/dev/tty
+	read -r answer </dev/tty || return 1
+	[[ $answer == [yY] || $answer == [yY][eE][sS] ]]
+}
+
+# config_env_vars FILE prints every ${VAR} the config references, once,
+# in order of first use. Commented-out lines do not count.
+config_env_vars() {
+	# shellcheck disable=SC2016 # matches a literal ${VAR}
+	{ grep -v '^[[:space:]]*#' "$1" | grep -o '\${[A-Z_][A-Z0-9_]*}' || true; } |
+		sed 's/^\${\(.*\)}$/\1/' | awk '!seen[$0]++'
+}
+
+# ssh_endpoints FILE prints "host port" for every ssh_host in the config.
+ssh_endpoints() {
+	local raw host port
+	sed -n 's/^[[:space:]]*-\{0,1\}[[:space:]]*ssh_host:[[:space:]]*//p' "$1" |
+		while IFS= read -r raw; do
+			raw=${raw%"${raw##*[![:space:]]}"}
+			raw=${raw#[\"\']}
+			raw=${raw%[\"\']}
+			raw=${raw##*@}
+			if [[ $raw == \[*\]* ]]; then
+				host=${raw#\[}
+				host=${host%%\]*}
+				port=${raw##*\]}
+				port=${port#:}
+			elif [[ $raw == *:* ]]; then
+				host=${raw%:*}
+				port=${raw##*:}
+			else
+				host=$raw
+				port=""
+			fi
+			[[ -n $host && $host != -* ]] || continue
+			printf '%s %s\n' "$host" "${port:-22}"
+		done | awk '!seen[$0]++'
+}
+
+# write_env_file FILE NAME VALUE [NAME VALUE ...] writes a private
+# EnvironmentFile. Inside double quotes, backslash-escaping \ " $ and `
+# means the same to systemd and to bash, so the service and this script
+# read the same value.
+write_env_file() {
+	local file=$1 name value
+	shift
+	rm -f "$file.new"
+	(umask 077 && : >"$file.new")
+	while (($#)); do
+		name=$1 value=$2
+		shift 2
+		if [[ $value == *$'\n'* ]]; then
+			rm -f "$file.new"
+			die "the value for $name contains a newline, which an environment file cannot hold"
+		fi
+		value=${value//\\/\\\\}
+		value=${value//\"/\\\"}
+		value=${value//\$/\\\$}
+		value=${value//\`/\\\`}
+		printf '%s="%s"\n' "$name" "$value" >>"$file.new"
+	done
+	mv -f "$file.new" "$file"
+}
+
+add_known_hosts_setting() {
+	local file=$1
+	grep -qx "[[:space:]]*known_hosts_file:[[:space:]]*$KNOWN_HOSTS" "$file" && return 0
+	if grep -q '^ssh:' "$file"; then
+		warn "$file already has an ssh: section; add 'known_hosts_file: $KNOWN_HOSTS' to it yourself"
+		return 1
+	fi
+	printf '\nssh:\n  known_hosts_file: %s\n' "$KNOWN_HOSTS" >>"$file"
+}
+
+with_env() {
+	(
+		set -a
+		# shellcheck source=/dev/null
+		. "$ENV_FILE"
+		set +a
+		"$@"
+	)
+}
+
+prompt_secrets() {
+	local pairs=() name value
+	while IFS= read -r name; do
+		while :; do
+			printf '%s (input hidden): ' "$name" >/dev/tty
+			IFS= read -rs value </dev/tty || die "no input for $name"
+			printf '\n' >/dev/tty
+			[[ -n $value ]] && break
+			printf 'an empty value is not allowed\n' >/dev/tty
+		done
+		pairs+=("$name" "$value")
+	done < <(config_env_vars "$CONFIG")
+	write_env_file "$ENV_FILE" "${pairs[@]}"
+}
+
+pin_host_keys() {
+	local scan=$TMP/known_hosts host port
+	[[ -f $KNOWN_HOSTS ]] && return 0
+	: >"$scan"
+	while read -r host port; do
+		ssh-keyscan -T 10 -p "$port" "$host" </dev/null >>"$scan" 2>/dev/null ||
+			warn "could not fetch the host key of $host:$port"
+	done < <(ssh_endpoints "$CONFIG")
+	if [[ ! -s $scan ]]; then
+		warn "no host keys collected; ssh will trust them on first use (see SECURITY.md)"
+		return 0
+	fi
+	say "host key fingerprints of the configured SSH hosts:"
+	ssh-keygen -lf "$scan"
+	printf 'Compare them with ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on each host.\n'
+	if ask_yes "Do these fingerprints match?"; then
+		install -m 0644 "$scan" "$KNOWN_HOSTS"
+		add_known_hosts_setting "$CONFIG" || true
+		say "host keys pinned in $KNOWN_HOSTS"
+	else
+		warn "host keys not pinned; ssh will trust them on first use (see SECURITY.md)"
+	fi
+}
+
+# configure brings an unconfigured host to a running service. It returns
+# non-zero when it stops early, which leaves the service disabled.
+configure() {
+	if [[ ! -f $CONFIG ]]; then
+		if ! has_tty; then
+			say "no $CONFIG yet; run it interactively to configure syncctl"
+			return 1
+		fi
+		say "creating $CONFIG; secrets are asked for afterwards"
+		"$BIN" init -o "$CONFIG" </dev/tty >/dev/tty || die "syncctl init failed"
+	fi
+	# The service runs as $SVC_USER and must read the config, which holds
+	# no secrets, however it was created.
+	chown "root:$SVC_USER" "$CONFIG"
+	chmod 0640 "$CONFIG"
+	if [[ ! -f $ENV_FILE ]]; then
+		if ! has_tty; then
+			say "no $ENV_FILE yet; run it interactively to enter the secrets"
+			return 1
+		fi
+		say "enter the secrets $CONFIG references; they go to $ENV_FILE (root only)"
+		prompt_secrets
+	fi
+	pin_host_keys
+	with_env "$BIN" config-validate -c "$CONFIG" ||
+		die "the configuration is invalid; fix $CONFIG or $ENV_FILE and run install.sh again"
+	say "configuration is valid"
+	if ! with_env runuser -u "$SVC_USER" -- "$BIN" doctor -c "$CONFIG"; then
+		if ! ask_yes "doctor reported problems. Start the service anyway?"; then
+			say "service not started; fix the problems above and run install.sh again"
+			return 1
+		fi
+	fi
+	systemctl enable --now syncctl
+	say "syncctl is running"
+}
+
 main() {
 	local version="" archive="" changed=""
 	while (($#)); do
@@ -166,26 +334,36 @@ main() {
 	say "installed $("$BIN" version 2>/dev/null | head -n1)"
 
 	systemctl daemon-reload
-	if [[ -n $changed ]] && systemctl is-enabled --quiet syncctl 2>/dev/null; then
-		systemctl restart syncctl
-		say "restarted the syncctl service"
+	if systemctl is-enabled --quiet syncctl 2>/dev/null; then
+		if [[ -n $changed ]]; then
+			systemctl restart syncctl
+			say "restarted the syncctl service"
+		fi
+	else
+		configure || true
 	fi
 
 	cat <<MSG
 
-syncctl's SSH public key (add it to authorized_keys on the primary and
-on this secondary, together with the sudoers allowlist in SECURITY.md):
+syncctl's SSH public key:
 
   $(runuser -u "$SVC_USER" -- cat "$SVC_HOME/.ssh/id_ed25519.pub")
-
 MSG
-	if ! systemctl is-enabled --quiet syncctl 2>/dev/null; then
-		cat <<MSG
-Next: create $CONFIG with 'syncctl init -o $CONFIG', put the secrets it
-references into $ENV_FILE (root:root, mode 0600), then run
-'systemctl enable --now syncctl'.
-MSG
+	if systemctl is-enabled --quiet syncctl 2>/dev/null; then
+		printf '\nLogs: journalctl -u syncctl -f    Metrics: metrics.addr in %s\n' "$CONFIG"
+		return
 	fi
+	cat <<MSG
+
+Before syncctl can run as a service:
+  1. Add the key above to authorized_keys on the primary and on this
+     secondary, and install the sudoers allowlist from SECURITY.md there.
+  2. Bootstrap PostgreSQL on this secondary as a streaming replica. This
+     DELETES its data directory. See "Step 5" in
+     https://github.com/$REPO/blob/main/docs/testing-guide.md
+  3. Run install.sh again. Its doctor run also checks that both sites
+     share their secrets; when it passes, the service starts.
+MSG
 }
 
 if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then

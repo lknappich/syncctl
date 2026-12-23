@@ -74,6 +74,41 @@ expect_success "unit runs the binary the script installs" grep -qx "ExecStart=$B
 expect_success "unit reads the env file the script writes" grep -qx "EnvironmentFile=$ENV_FILE" "$repo/deploy/syncctl.service"
 expect_success "unit runs as the user the script creates" grep -qx "User=$SVC_USER" "$repo/deploy/syncctl.service"
 
+# shellcheck disable=SC2016 # the characters must stay literal
+weird='p@ss w$rd"#'"'"'\`x`'
+cat >"$work/cfg.yaml" <<'YAML'
+primary:
+  ssh_host: admin@primary.example.com:2222
+  postgres:
+    password: ${PG_CTRL_PASSWORD}
+    replication_password: ${PG_REPL_PASSWORD}
+# secret_token: ${WEBHOOK_SECRET_TOKEN}
+secondaries:
+  - ssh_host: "secondary.example.com"
+    postgres:
+      password: ${PG_CTRL_PASSWORD}
+  - ssh_host: '[2001:db8::1]:22'
+YAML
+expect_success "env vars come from the config, once each, skipping comments" \
+	test "$(config_env_vars "$work/cfg.yaml" | tr '\n' ' ')" = "PG_CTRL_PASSWORD PG_REPL_PASSWORD "
+expect_success "ssh endpoints are host and port, user dropped" \
+	test "$(ssh_endpoints "$work/cfg.yaml" | tr '\n' ';')" = "primary.example.com 2222;secondary.example.com 22;2001:db8::1 22;"
+write_env_file "$work/env" WEIRD "$weird" PLAIN plain
+expect_success "env file is private" test "$(stat -c %a "$work/env")" = 600
+expect_success "a secret with quotes, dollar, backslash and backtick survives bash" \
+	test "$(bash -c 'set -a; . "$1"; printf %s "$WEIRD"' _ "$work/env")" = "$weird"
+(umask 022 && printf 'stale' >"$work/env3.new")
+write_env_file "$work/env3" A b
+expect_success "a stale temp file does not widen the env file's mode" test "$(stat -c %a "$work/env3")" = 600
+expect_failure "a secret with a newline is refused" write_env_file "$work/env2" BAD $'a\nb'
+cp "$work/cfg.yaml" "$work/cfg-ssh.yaml"
+expect_success "known_hosts setting is added when there is no ssh section" add_known_hosts_setting "$work/cfg-ssh.yaml"
+expect_success "added setting is a top-level ssh block" grep -qx "  known_hosts_file: $KNOWN_HOSTS" "$work/cfg-ssh.yaml"
+expect_success "adding the setting twice is a no-op" add_known_hosts_setting "$work/cfg-ssh.yaml"
+expect_success "the setting appears once" test "$(grep -c known_hosts_file "$work/cfg-ssh.yaml")" = 1
+printf 'ssh:\n  strict_host_key_checking: "yes"\n' >"$work/cfg-own-ssh.yaml"
+expect_failure "an existing ssh section without the setting is left for the admin" add_known_hosts_setting "$work/cfg-own-ssh.yaml"
+
 if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	pubkey="$SVC_HOME/.ssh/id_ed25519.pub"
 	expect_success "install from archive" sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz"
@@ -97,6 +132,24 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	sudo rmdir "$victim"
 	expect_failure "install from archive without unit fails" sudo bash "$repo/scripts/install.sh" --archive "$work/without-unit.tar.gz"
 	expect_success "failed install leaves the binary alone" test "$(stat -c %Y "$BIN")" = "$bin_before"
+	expect_success "unconfigured non-interactive run asks for an interactive one" \
+		grep -q 'run it interactively' <(sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" </dev/null 2>&1)
+	expect_failure "unconfigured install leaves the service disabled" systemctl is-enabled --quiet syncctl
+	sed -e 's/^\(\s*host:\).*/\1 127.0.0.1/' -e 's/^\(\s*ssh_host:\).*/\1 127.0.0.1:1/' "$repo/deploy/config.example.yaml" >"$work/config.yaml"
+	sudo install -m 0600 -o root -g root "$work/config.yaml" "$CONFIG"
+	write_env_file "$work/env-root" PG_CTRL_PASSWORD a PG_REPL_PASSWORD b SEC_REPL_PASSWORD c S3_AK d S3_SK e WEIRD "$weird"
+	sudo install -m 0600 -o root -g root "$work/env-root" "$ENV_FILE"
+	expect_success "systemd reads a tricky secret unchanged" \
+		test "$(sudo systemd-run --quiet --pipe --wait -p EnvironmentFile="$ENV_FILE" printenv WEIRD)" = "$weird"
+	# shellcheck disable=SC2024 # the output file belongs to the calling user
+	sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz" </dev/null >"$work/configured.out" 2>&1 || true
+	expect_success "configured run validates the config" grep -q 'configuration is valid' "$work/configured.out"
+	expect_failure "failing doctor without a terminal does not start the service" systemctl is-active --quiet syncctl
+	expect_success "an admin-written config becomes readable by the service" test "$(sudo stat -c '%U:%G %a' "$CONFIG")" = "root:$SVC_USER 640"
+	expect_success "the service user sees the secrets" \
+		test "$(sudo bash -c "source '$repo/scripts/install.sh'; with_env runuser -u $SVC_USER -- printenv S3_SK")" = e
+	expect_success "env file stays root-only" test "$(sudo stat -c '%U:%G %a' "$ENV_FILE")" = "root:root 600"
+	expect_failure "host keys are not pinned without confirmation" sudo test -e "$KNOWN_HOSTS"
 else
 	printf 'skip full install (needs CI=true and passwordless sudo)\n'
 fi
