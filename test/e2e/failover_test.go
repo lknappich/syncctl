@@ -124,3 +124,66 @@ func failoverDrill(t *testing.T, ctx context.Context, step func(string, bool, fu
 		mustWrite(t)
 	})
 }
+
+// roleSwap brings the lost primary back and makes it a replica of the
+// promoted site. It runs after failoverDrill.
+func roleSwap(t *testing.T, ctx context.Context, step func(string, bool, func(*testing.T))) {
+	adopt := func() (string, error) {
+		ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+		defer cancel()
+		return syncctl(ctx, "syncctl", "adopt-as-secondary", "--new-primary", secondary, "--wipe-pgdata")
+	}
+	waitForRow := func(t *testing.T, n string) {
+		t.Helper()
+		if out, err := psql(ctx, secondary, "CREATE TABLE IF NOT EXISTS syncctl_e2e_swap (n int); "+
+			"INSERT INTO syncctl_e2e_swap VALUES ("+n+")"); err != nil {
+			t.Fatalf("write on %s: %v\n%s", secondary, err, out)
+		}
+		poll(t, stepTimeout, pollInterval, "row "+n+" to reach "+primary, func() (bool, string) {
+			out, err := psql(ctx, primary, "SELECT pg_is_in_recovery(), count(*) FROM syncctl_e2e_swap WHERE n = "+n)
+			return err == nil && out == "t|1", out
+		})
+	}
+
+	step("old_primary_returns", true, func(t *testing.T) {
+		mustRun(t, ctx, "docker", "start", primary)
+		mustExec(t, ctx, primary, "", "sh", "-c", "mkdir -p /run/sshd && /usr/sbin/sshd")
+		// The container reconfigures again and restarts services meanwhile.
+		poll(t, bootTimeout, pollInterval, primary+" second reconfigure to finish", func() (bool, string) {
+			out, _ := run(ctx, "docker", "logs", primary)
+			return strings.Count(out, "gitlab Reconfigured!") >= 2, "no second 'gitlab Reconfigured!' line yet"
+		})
+		poll(t, bootTimeout, pollInterval, primary+" postgresql", func() (bool, string) {
+			out, err := psql(ctx, primary, "SELECT pg_is_in_recovery()")
+			return err == nil && out == "f", out
+		})
+	})
+
+	step("adopt_refused_while_old_primary_is_writable", true, func(t *testing.T) {
+		out, err := adopt()
+		t.Logf("adopt-as-secondary:\n%s", out)
+		if err == nil || !strings.Contains(out, "is writable") {
+			t.Fatalf("a writable old primary must be refused; err = %v", err)
+		}
+		if out, err := psql(ctx, primary, "SELECT count(*) FROM syncctl_e2e_before_outage"); err != nil || out != "1" {
+			t.Fatalf("%s was changed: %q (%v)", primary, out, err)
+		}
+	})
+
+	step("adopt_makes_a_working_replica", true, func(t *testing.T) {
+		mustExec(t, ctx, primary, "", "gitlab-ctl", "stop")
+		out, err := adopt()
+		t.Logf("adopt-as-secondary:\n%s", out)
+		if err != nil {
+			t.Fatalf("adopt-as-secondary: %v", err)
+		}
+		waitForRow(t, "1")
+	})
+
+	// A connection made during the swap would survive the loss of the
+	// credentials it was made with.
+	step("replica_survives_a_restart", false, func(t *testing.T) {
+		mustExec(t, ctx, primary, "", "gitlab-ctl", "restart", "postgresql")
+		waitForRow(t, "2")
+	})
+}

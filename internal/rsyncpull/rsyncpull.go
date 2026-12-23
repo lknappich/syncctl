@@ -5,6 +5,7 @@ package rsyncpull
 import (
 	"fmt"
 	"os"
+	"os/user"
 	"path"
 	"strings"
 )
@@ -20,6 +21,7 @@ const (
 // Identity is the account syncctl runs as, and what its ssh needs to keep
 // working when rsync is started as root.
 type Identity struct {
+	Name     string
 	UID, GID int
 	Home     string
 	AuthSock string
@@ -27,7 +29,12 @@ type Identity struct {
 
 // Self returns the Identity of the running process.
 func Self() Identity {
+	var name string
+	if u, err := user.Current(); err == nil {
+		name = u.Username
+	}
 	return Identity{
+		Name:     name,
 		UID:      os.Geteuid(),
 		GID:      os.Getegid(),
 		Home:     os.Getenv("HOME"),
@@ -53,8 +60,9 @@ type Spec struct {
 // --copy-as (rsync 3.2.0, older versions reject it) makes rsync switch to
 // Owner before it resolves Target, and after it has started the transport.
 //
-// The switch needs root, so unless syncctl is root, rsync runs under
-// "sudo -n", which fails instead of prompting when the rule is missing.
+// The switch needs root, so unless syncctl is root or Owner itself, rsync
+// runs under "sudo -n", which fails instead of prompting when the rule is
+// missing.
 //
 // The ssh that rsync spawns must not stay root, or it would use root's keys
 // and known_hosts, so setpriv returns it to the invoking account first. sudo
@@ -72,8 +80,10 @@ func (id Identity) Command(s Spec) (string, []string, error) {
 		}
 	}
 
+	// Writing its own files takes no other account and so no sudo rule.
+	asSelf := id.UID != 0 && id.Name == s.Owner
 	transport := s.SSHCommand
-	if id.UID != 0 {
+	if id.UID != 0 && !asSelf {
 		transport = id.dropPrivileges() + " " + transport
 	}
 	args := []string{
@@ -81,19 +91,23 @@ func (id Identity) Command(s Spec) (string, []string, error) {
 		// Nothing in GitLab's data needs these, so do not create them on the
 		// primary's say-so.
 		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
-		"--copy-as=" + s.Owner,
+	}
+	if !asSelf {
+		args = append(args, "--copy-as="+s.Owner)
+	}
+	args = append(args,
 		// -s stops the remote shell from expanding the path, so one
 		// containing spaces or glob characters is taken literally.
 		"-s",
 		"-e", transport,
 		"--rsync-path", "sudo rsync",
-	}
+	)
 	if s.DryRun {
 		args = append(args, "--dry-run")
 	}
 	args = append(args, s.Destination+":"+s.Source+"/", s.Target+"/")
 
-	if id.UID == 0 {
+	if id.UID == 0 || asSelf {
 		return "rsync", args, nil
 	}
 	return "sudo", append([]string{"-n", "rsync"}, args...), nil

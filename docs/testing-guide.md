@@ -264,8 +264,9 @@ To reverse (make the old primary a secondary again):
 ./bin/syncctl adopt-as-secondary --old-primary-ssh <old_primary:22> -c config.yaml
 ```
 
-It asks PostgreSQL on both sites first and changes nothing unless the new
-primary took over last. A stopped PostgreSQL on the old primary is fine.
+Stop GitLab on the old primary first (`sudo gitlab-ctl stop`). The command
+asks both sites and changes nothing if the new primary was not promoted, or
+if PostgreSQL on the old one is still writable.
 
 ### Step 12: Generate a runbook for your environment
 
@@ -297,7 +298,11 @@ The `db_key_base` on the secondary doesn't match the primary. SSH to the
 secondary, edit `/etc/gitlab/gitlab.rb`, copy the value from the primary,
 and run `sudo gitlab-ctl reconfigure`.
 
-### rsync fails with "permission denied"
+### rsync fails with "permission denied" or "sudo: a password is required"
+On the secondary, the local rsync writes as `git` or `registry`. Unless
+`syncctl` runs as root, that takes the `/usr/bin/rsync` sudo rule from
+[SECURITY.md](../SECURITY.md), rsync 3.2.0 or later, and `setpriv`.
+
 The SSH user on the primary needs read access to
 `/var/opt/gitlab/git-data/repositories`. Typically run as the `git` user:
 ```sh

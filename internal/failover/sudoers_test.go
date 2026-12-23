@@ -28,6 +28,16 @@ func TestDocumentedSudoersRulesCoverEveryCommand(t *testing.T) {
 			return fc.AdoptAsSecondary(context.Background(), "p.example:22", "s")
 		})
 	}
+	// The passfile is only removed when the backup fails.
+	failed := &fakeSites{timeline: 2, failOn: "pg_basebackup"}
+	if err := drillController(failed).AdoptAsSecondary(context.Background(), "p.example:22", "s"); err == nil {
+		t.Fatal("adopt must report a failed backup")
+	}
+	for _, c := range failed.cmds {
+		if strings.Contains(c, "rm -f") {
+			commands = append(commands, c)
+		}
+	}
 	for i, c := range commands {
 		_, commands[i], _ = strings.Cut(c, " ") // drop the host
 	}
