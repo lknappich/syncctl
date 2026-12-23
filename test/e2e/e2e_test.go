@@ -314,6 +314,18 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	step("git_repo_owned_by_git", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		if repoRel == "" {
+			t.Skip("no repository path from seed")
+		}
+		repo := reposDir + "/" + repoRel
+		out := mustExec(t, ctx, secondary, "", "stat", "-c", "%U:%G", repo, repo+"/HEAD")
+		if got := strings.Fields(out); len(got) != 2 || got[0] != "git:git" || got[1] != "git:git" {
+			t.Fatalf("owner of %s and its HEAD = %q, want git:git", repo, got)
+		}
+	})
+
 	step("sync_postgres_reports_lag", false, func(t *testing.T) {
 		skipIfKnown(t, known)
 		if !strings.Contains(syncOut, "[OK] postgres") {
