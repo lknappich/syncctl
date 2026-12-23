@@ -203,7 +203,7 @@ func TestPromoteDryRunRunsNothing(t *testing.T) {
 
 // gitlab-ctl start starts sidekiq too, so it has to be stopped afterwards.
 func TestAdoptStopsSidekiqAfterStartingGitLab(t *testing.T) {
-	f := newStandby()
+	f := &fakeSites{timeline: 2} // s has been promoted
 	fc := drillController(f)
 	if err := fc.AdoptAsSecondary(context.Background(), "old.example:22", "s"); err != nil {
 		t.Fatal(err)
