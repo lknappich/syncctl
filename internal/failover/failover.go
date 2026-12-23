@@ -310,6 +310,8 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	_, _ = fmt.Fprintf(w, "4. When the old primary recovers, run: syncctl adopt-as-secondary --new-primary %s --old-primary-ssh %s\n",
 		shellquote.Quote(promoted.Name), oldPrimarySSH)
 	_, _ = fmt.Fprintln(w, "5. Verify webhook secrets and access tokens work (behavioral check)")
+	_, _ = fmt.Fprintln(w, "Registry: if you set it read-only on this site (maintenance readonly in registry['storage'] "+
+		"in gitlab.rb), disable that and run `gitlab-ctl reconfigure`, or pushes keep failing")
 
 	var others []string
 	for _, s := range c.cfg.Secondaries {
@@ -429,11 +431,12 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 					shellquote.Quote(newPrimary.Postgres.ReplicationUser),
 					shellquote.Quote(remotePGData)))
 		}},
-		{"enable read-only mode on old primary", func(ctx context.Context) error {
-			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.remote)
-		}},
 		{"start gitlab on old primary as secondary", func(ctx context.Context) error {
 			return c.sshSecondary(ctx, oldPrimarySSH, "sudo gitlab-ctl start")
+		}},
+		// After the start, which would otherwise start sidekiq again.
+		{"enable read-only mode on old primary", func(ctx context.Context) error {
+			return readonly.EnableWithConfig(ctx, oldPrimarySSH, c.dryRun, c.remote)
 		}},
 	}
 

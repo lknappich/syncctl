@@ -28,9 +28,8 @@ The following table enumerates every `sudo` command the tool runs:
 
 | Command | Host | Purpose |
 |---|---|---|
-| `sudo gitlab-ctl deploy-registry-readonly start/stop` | secondary | Enable/disable registry read-only mode |
-| `sudo gitlab-ctl sidekiq pause/resume` | secondary | Pause/resume background job processing |
-| `sudo gitlab-ctl stop puma`, `sudo gitlab-ctl stop sidekiq` | secondary | Stop what writes to the database before promotion |
+| `sudo gitlab-ctl stop/start sidekiq` | secondary/old-primary | No background jobs while a site is a replica |
+| `sudo gitlab-ctl stop puma`, `stop sidekiq` | secondary | Stop what writes to the database before promotion |
 | `sudo gitlab-ctl stop/start` | secondary/old-primary | Start GitLab after promotion; stop/start the old primary during role-swap |
 | `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery |
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
@@ -45,12 +44,11 @@ Configure a locked-down sudoers allowlist on each host rather than
 granting blanket `NOPASSWD: ALL`. Example for the secondary:
 
 ```
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl deploy-registry-readonly *
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl sidekiq *
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop puma
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
+syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *

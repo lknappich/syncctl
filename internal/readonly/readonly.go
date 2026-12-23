@@ -1,15 +1,16 @@
-// Package readonly suppresses writes on a secondary GitLab instance via
-// SSH. It does this by:
-//   - putting the container registry into read-only mode so no pushes
-//     land on the replica, and
-//   - pausing Sidekiq so no background jobs run on the secondary while it
-//     is a replica.
-//
-// Both are standard GitLab omnibus administration, available on CE.
+// Package readonly suppresses background writes on a secondary GitLab
+// instance by stopping Sidekiq over SSH, with the gitlab-ctl service
+// commands GitLab documents for CE
+// (https://docs.gitlab.com/administration/read_only_gitlab/).
 // Application settings are left alone: they live in the replicated
 // database, which rejects writes while the secondary is a standby.
 // We deliberately do not use GitLab's Maintenance Mode, which is a paid
 // Premium/Ultimate feature.
+//
+// The container registry is not touched. Its documented read-only mode is
+// registry['storage'] in gitlab.rb followed by a reconfigure, and that
+// setting replaces the operator's whole storage configuration, so editing
+// it automatically is not safe.
 //
 // These measures shrink the write surface; they are not a hard read-only
 // guarantee. The replica's Postgres is a physical standby and rejects
@@ -22,46 +23,35 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
-// Enable applies the write-suppression measures to the secondary:
-//  1. Start the registry read-only filter.
-//  2. Pause Sidekiq (no job processing on the replica).
+// Enable stops Sidekiq on the secondary. Stopping a stopped service does
+// nothing, so it is safe at every `serve` startup.
 func Enable(ctx context.Context, sshHost string, dryRun bool) error {
 	return EnableWithConfig(ctx, sshHost, dryRun, sshexec.Default)
 }
 
 // EnableWithConfig is like Enable but runs through sshCfg.
 func EnableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner) error {
-	for _, cmd := range []string{
-		"sudo gitlab-ctl deploy-registry-readonly start",
-		"sudo gitlab-ctl sidekiq pause",
-	} {
-		if err := runSSH(ctx, sshHost, dryRun, sshCfg, cmd); err != nil {
-			return err
-		}
+	if err := runSSH(ctx, sshHost, dryRun, sshCfg, "sudo gitlab-ctl stop sidekiq"); err != nil {
+		return err
 	}
+	log.Info().Str("ssh_host", sshHost).Msg("syncctl does not change the registry; to block pushes to a secondary's registry, " +
+		"set its maintenance readonly mode in registry['storage'] in gitlab.rb and run `gitlab-ctl reconfigure`")
 	return nil
 }
 
-// Disable restores normal read-write mode on the secondary (used after
-// promotion to primary).
+// Disable starts Sidekiq again (used after promotion to primary).
 func Disable(ctx context.Context, sshHost string, dryRun bool) error {
 	return DisableWithConfig(ctx, sshHost, dryRun, sshexec.Default)
 }
 
 // DisableWithConfig is like Disable but runs through sshCfg.
 func DisableWithConfig(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner) error {
-	for _, cmd := range []string{
-		"sudo gitlab-ctl deploy-registry-readonly stop",
-		"sudo gitlab-ctl sidekiq resume",
-	} {
-		if err := runSSH(ctx, sshHost, dryRun, sshCfg, cmd); err != nil {
-			return err
-		}
-	}
-	return nil
+	return runSSH(ctx, sshHost, dryRun, sshCfg, "sudo gitlab-ctl start sidekiq")
 }
 
 func runSSH(ctx context.Context, sshHost string, dryRun bool, sshCfg sshexec.Runner, cmd string) error {

@@ -228,11 +228,14 @@ Key metrics to check:
 ```
 
 This will:
-1. Stop GitLab on the secondary.
-2. Promote PostgreSQL on the secondary (pg_ctl promote).
-3. Disable read-only mode.
+1. Stop Puma and Sidekiq on the secondary; PostgreSQL keeps running.
+2. Promote PostgreSQL on the secondary (pg_ctl promote) and wait until
+   `pg_is_in_recovery()` is false.
+3. Disable read-only mode (start Sidekiq).
 4. Start GitLab on the secondary.
 5. Print a post-failover runbook.
+
+If a step fails, fix the cause and run the same command again.
 
 After failover, the secondary is now the primary. Verify:
 - The web UI loads on the secondary's URL.

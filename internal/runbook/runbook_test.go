@@ -261,3 +261,16 @@ func TestRunbookAdoptCommandWithoutPrimarySSHHost(t *testing.T) {
 		t.Errorf("runbook missing %q:\n%s", want, buf.String())
 	}
 }
+
+func TestRunbookExplainsRegistryReadOnly(t *testing.T) {
+	var buf bytes.Buffer
+	cfg := &config.Config{Secondaries: []config.SiteConfig{{Name: "s"}}}
+	if err := Generate(&buf, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"registry['storage']", "'readonly' => { 'enabled' => true }", "gitlab-ctl reconfigure", "pg_is_in_recovery()", "safe to run again"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("runbook does not mention %q", want)
+		}
+	}
+}

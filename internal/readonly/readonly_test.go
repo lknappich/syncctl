@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -95,4 +96,17 @@ func dryRunCommands(t *testing.T, run func() error) []string {
 		}
 	}
 	return cmds
+}
+
+// Only documented gitlab-ctl service commands. Both are no-ops when sidekiq
+// is already in that state, which `serve` relies on at every startup.
+func TestCommandsAreTheDocumentedServiceCommands(t *testing.T) {
+	enable := dryRunCommands(t, func() error { return Enable(context.Background(), "example.com:22", true) })
+	disable := dryRunCommands(t, func() error { return Disable(context.Background(), "example.com:22", true) })
+	if !slices.Equal(enable, []string{"sudo gitlab-ctl stop sidekiq"}) {
+		t.Errorf("enable = %q", enable)
+	}
+	if !slices.Equal(disable, []string{"sudo gitlab-ctl start sidekiq"}) {
+		t.Errorf("disable = %q", disable)
+	}
 }

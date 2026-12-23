@@ -120,7 +120,7 @@ func TestPromoteCommandOrder(t *testing.T) {
 	}
 	got := f.mutations()
 	want := []string{cmdStopPuma, cmdStopSidekiq, cmdPromote,
-		"sudo gitlab-ctl deploy-registry-readonly stop", "sudo gitlab-ctl sidekiq resume", cmdStart}
+		"sudo gitlab-ctl start sidekiq", cmdStart}
 	if !slices.Equal(got, want) {
 		t.Fatalf("commands:\n%q\nwant\n%q", got, want)
 	}
@@ -173,5 +173,34 @@ func TestPromoteDryRunRunsNothing(t *testing.T) {
 		if !strings.Contains(out.String(), "[dry-run] step: "+step.name) {
 			t.Errorf("dry run does not mention step %q:\n%s", step.name, out.String())
 		}
+	}
+}
+
+// gitlab-ctl start starts sidekiq too, so it has to be stopped afterwards.
+func TestAdoptStopsSidekiqAfterStartingGitLab(t *testing.T) {
+	f := newStandby()
+	fc := drillController(f)
+	if err := fc.AdoptAsSecondary(context.Background(), "old.example:22", "s"); err != nil {
+		t.Fatal(err)
+	}
+	start := slices.Index(f.cmds, "old.example:22 sudo gitlab-ctl start")
+	stop := slices.Index(f.cmds, "old.example:22 sudo gitlab-ctl stop sidekiq")
+	if start < 0 || stop < start {
+		t.Fatalf("commands = %q", f.cmds)
+	}
+}
+
+// syncctl does not edit gitlab.rb, so the operator has to be told when a
+// registry setting might still block pushes.
+func TestPostFailoverRunbookMentionsRegistryReadOnly(t *testing.T) {
+	f := newStandby()
+	fc := drillController(f)
+	var out bytes.Buffer
+	fc.out = &out
+	if err := fc.Promote(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "registry") || !strings.Contains(out.String(), "gitlab-ctl reconfigure") {
+		t.Fatalf("runbook:\n%s", out.String())
 	}
 }

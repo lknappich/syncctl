@@ -82,6 +82,26 @@ Rehearse it first with --dry-run in place of --yes. If the primary is
 still answering health checks and you are promoting deliberately, add
 --force — that is the split-brain case, so be sure.
 
+The command stops Puma and Sidekiq on the secondary, runs pg_ctl promote
+while PostgreSQL keeps running, waits until ` + "`pg_is_in_recovery()`" + ` is
+false, and starts GitLab. If it fails part way, fix the cause and run it
+again: it is safe to run again.
+
+### Registry read-only mode
+
+syncctl does not edit gitlab.rb. To block pushes to a secondary's
+registry, add its maintenance mode to the ` + "`registry['storage']`" + ` hash on
+that host, keeping your existing storage keys, and run
+` + "`gitlab-ctl reconfigure`" + `:
+
+    registry['storage'] = {
+      # ...your existing storage configuration...
+      'maintenance' => { 'readonly' => { 'enabled' => true } }
+    }
+
+See https://docs.gitlab.com/administration/packages/container_registry/.
+After promoting that site, set ` + "`'enabled' => false`" + ` and reconfigure again.
+
 ### Post-failover checklist
 
 1. Update DNS to point the primary hostname to the new primary's IP.

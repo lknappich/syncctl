@@ -60,7 +60,7 @@ promotion.
 ### Sidekiq
 
 Not replicated. In-flight jobs at the moment of primary failure are
-the only accepted RPO loss. The secondary's Sidekiq is paused while in
+the only accepted RPO loss. The secondary's Sidekiq is stopped while in
 read-only mode.
 
 ## Control plane
