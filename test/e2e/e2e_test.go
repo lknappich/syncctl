@@ -326,6 +326,32 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	// The account owning GitLab's data can replace a directory below it with a
+	// symlink. The sweep must then not write or delete where root could.
+	step("sync_refuses_planted_symlink", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		const victim = "/var/opt/syncctl-e2e-victim"
+		saved := reposDir + ".syncctl-e2e-saved"
+		t.Cleanup(func() {
+			mustExec(t, ctx, secondary, "", "sh", "-c",
+				"if [ -d "+saved+" ]; then rm -f "+reposDir+" && mv "+saved+" "+reposDir+"; fi; rm -rf "+victim)
+		})
+		mustExec(t, ctx, secondary, "", "sh", "-c",
+			"mkdir -m 755 "+victim+" && touch "+victim+"/sentinel && mv "+reposDir+" "+saved+
+				" && ln -s "+victim+" "+reposDir+" && chown -h git:git "+reposDir)
+
+		out, err := syncctl(ctx, "syncctl", "sync")
+		if err != nil {
+			t.Fatalf("sync: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "[DRIFT] git_rsync") || !strings.Contains(out, "Permission denied") {
+			t.Errorf("git_rsync was not refused:\n%s", out)
+		}
+		if got := strings.TrimSpace(mustExec(t, ctx, secondary, "", "ls", "-A", victim)); got != "sentinel" {
+			t.Errorf("symlink target was changed, now holds %q", got)
+		}
+	})
+
 	step("sync_postgres_reports_lag", false, func(t *testing.T) {
 		skipIfKnown(t, known)
 		if !strings.Contains(syncOut, "[OK] postgres") {
