@@ -123,6 +123,7 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
 syncctl ALL=(root) NOPASSWD: /opt/gitlab/embedded/bin/gitlab-rails runner *
 syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep *
+syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 `
 		// The image's own sshd is disabled (GITLAB_DISABLE_OPENSSH) because its
 		// config only admits the git user. Ubuntu's sshd runs with its default

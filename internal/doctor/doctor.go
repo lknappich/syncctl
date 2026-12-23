@@ -2,7 +2,7 @@
 // secondary GitLab sites to verify that syncctl can orchestrate
 // replication. It checks SSH connectivity, PostgreSQL reachability,
 // replication user privileges, db_key_base presence, rsync/git availability,
-// and object storage access.
+// version and gitlab-secrets.json parity, and object storage access.
 package doctor
 
 import (
@@ -18,8 +18,10 @@ import (
 
 	"github.com/lknappich/syncctl/internal/config"
 	"github.com/lknappich/syncctl/internal/dbkey"
+	"github.com/lknappich/syncctl/internal/secretsparity"
 	"github.com/lknappich/syncctl/internal/shellquote"
 	"github.com/lknappich/syncctl/internal/sshexec"
+	"github.com/lknappich/syncctl/internal/versionparity"
 )
 
 // PoolFactory builds a *pgxpool.Pool from a DSN. Tests can inject a
@@ -45,6 +47,12 @@ type poolAdapter struct {
 
 func (a *poolAdapter) QueryRow(ctx context.Context, sql string, args ...any) Row {
 	return a.Pool.QueryRow(ctx, sql, args...)
+}
+
+type versionQuerier struct{ Pool }
+
+func (q versionQuerier) QueryRow(ctx context.Context, sql string, args ...any) versionparity.Row {
+	return q.Pool.QueryRow(ctx, sql, args...)
 }
 
 // Check represents a single prerequisite check.
@@ -102,10 +110,12 @@ func (r *Result) add(c Check) { r.Checks = append(r.Checks, c) }
 
 func (r *Result) checks(ctx context.Context, cfg *config.Config, runner sshexec.Runner, pf PoolFactory) {
 	// --- SSH connectivity ---
-	r.add(sshCheck(ctx, "primary", cfg.Primary.SSHHost, runner))
+	primarySSH := sshCheck(ctx, "primary", cfg.Primary.SSHHost, runner)
+	r.add(primarySSH)
 
 	// --- PostgreSQL: primary control connection ---
-	r.add(pgControlCheck(ctx, "primary", cfg.Primary.Postgres, pf))
+	primaryPG := pgControlCheck(ctx, "primary", cfg.Primary.Postgres, pf)
+	r.add(primaryPG)
 
 	// --- PostgreSQL: replication user exists and has REPLICATION ---
 	r.add(pgReplicationRoleCheck(ctx, "primary", cfg.Primary.Postgres, pf))
@@ -135,15 +145,27 @@ func (r *Result) checks(ctx context.Context, cfg *config.Config, runner sshexec.
 	// --- git available on primary ---
 	r.add(gitCheck(ctx, "primary", cfg.Primary.SSHHost, runner))
 
+	// One primary pool serves the version comparison of every secondary.
+	var primaryPool Pool
+	var primaryPoolErr error
+	if primaryPG.Status == "PASS" && len(cfg.Secondaries) > 0 {
+		primaryPool, primaryPoolErr = pf(ctx, cfg.Primary.Postgres.DSN())
+		if primaryPoolErr == nil {
+			defer primaryPool.Close()
+		}
+	}
+
 	// --- Per-secondary checks ---
 	for _, sc := range cfg.Secondaries {
 		label := "secondary:" + sc.Name
 
 		// SSH.
-		r.add(sshCheck(ctx, label, sc.SSHHost, runner))
+		secondarySSH := sshCheck(ctx, label, sc.SSHHost, runner)
+		r.add(secondarySSH)
 
 		// PG control connection.
-		r.add(pgControlCheck(ctx, label, sc.Postgres, pf))
+		secondaryPG := pgControlCheck(ctx, label, sc.Postgres, pf)
+		r.add(secondaryPG)
 
 		// PG is in recovery (should be a standby).
 		r.add(pgInRecoveryCheck(ctx, label, sc.Postgres, pf))
@@ -154,6 +176,36 @@ func (r *Result) checks(ctx context.Context, cfg *config.Config, runner sshexec.
 		// db_key_base matches primary.
 		if cfg.Primary.SSHHost != "" && sc.SSHHost != "" {
 			r.add(dbKeyParityCheck(ctx, cfg.Primary.SSHHost, sc.SSHHost, sc.Name, runner))
+		}
+
+		// PostgreSQL major version matches primary.
+		pgName := "version:postgres:" + sc.Name
+		switch {
+		case primaryPG.Status != "PASS":
+			r.add(notChecked(pgName, "version", primaryPG.Name))
+		case secondaryPG.Status != "PASS":
+			r.add(notChecked(pgName, "version", secondaryPG.Name))
+		case primaryPoolErr != nil:
+			r.add(Check{Name: pgName, Category: "version",
+				Status: "FAIL", Detail: fmt.Sprintf("primary: connect: %v", primaryPoolErr)})
+		default:
+			r.add(pgVersionParityCheck(ctx, pgName, primaryPool, sc.Postgres, pf))
+		}
+
+		// GitLab version and gitlab-secrets.json match primary.
+		gitlabName := "version:gitlab:" + sc.Name
+		secretsName := "secrets:parity:" + sc.Name
+		switch {
+		case primarySSH.Status != "PASS":
+			r.add(notChecked(gitlabName, "version", primarySSH.Name))
+			r.add(notChecked(secretsName, "secrets", primarySSH.Name))
+		case secondarySSH.Status != "PASS":
+			r.add(notChecked(gitlabName, "version", secondarySSH.Name))
+			r.add(notChecked(secretsName, "secrets", secondarySSH.Name))
+		default:
+			res := versionparity.CompareGitLab(ctx, cfg.Primary.SSHHost, sc.SSHHost, runner)
+			r.add(versionCheck(gitlabName, res))
+			r.add(secretsParityCheck(ctx, secretsName, cfg.Primary.SSHHost, sc.SSHHost, runner))
 		}
 
 		// rsync available.
@@ -487,6 +539,59 @@ func dbKeyParityCheck(ctx context.Context, primarySSH, secondarySSH, secondaryNa
 	}
 	return Check{Name: "dbkey:parity:" + secondaryName, Category: "dbkey",
 		Status: "PASS", Detail: "primary and secondary match"}
+}
+
+// notChecked stays non-OK without repeating the error that the named check
+// already reports.
+func notChecked(name, category, cause string) Check {
+	return Check{Name: name, Category: category,
+		Status: "WARN", Detail: "not checked: see " + cause}
+}
+
+func pgVersionParityCheck(ctx context.Context, name string, primary Pool, secondary config.PostgresConfig, pf PoolFactory) Check {
+	connCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	pool, err := pf(connCtx, secondary.DSN())
+	if err != nil {
+		return Check{Name: name, Category: "version",
+			Status: "FAIL", Detail: fmt.Sprintf("secondary: connect: %v", err)}
+	}
+	defer pool.Close()
+	return versionCheck(name, versionparity.ComparePostgres(connCtx, versionQuerier{primary}, versionQuerier{pool}))
+}
+
+func versionCheck(name string, res versionparity.Result) Check {
+	status := "FAIL"
+	switch res.Status {
+	case versionparity.StatusOK:
+		status = "PASS"
+	case versionparity.StatusWarn:
+		status = "WARN"
+	}
+	return Check{Name: name, Category: "version", Status: status, Detail: res.Message}
+}
+
+func secretsParityCheck(ctx context.Context, name, primarySSH, secondarySSH string, runner sshexec.Runner) Check {
+	res, err := secretsparity.Compare(ctx, runner, primarySSH, secondarySSH)
+	if err != nil {
+		return Check{Name: name, Category: "secrets", Status: "FAIL",
+			Detail: fmt.Sprintf("cannot compare (host A = primary, host B = secondary): %v", err)}
+	}
+	if res.Equal() {
+		return Check{Name: name, Category: "secrets",
+			Status: "PASS", Detail: "gitlab-secrets.json matches"}
+	}
+	var diffs []string
+	for _, d := range []struct {
+		label string
+		keys  []string
+	}{{"differ", res.Differ}, {"only on primary", res.OnlyA}, {"only on secondary", res.OnlyB}} {
+		if len(d.keys) > 0 {
+			diffs = append(diffs, d.label+": "+strings.Join(d.keys, ", "))
+		}
+	}
+	return Check{Name: name, Category: "secrets", Status: "FAIL",
+		Detail: "gitlab-secrets.json mismatch: " + strings.Join(diffs, "; ")}
 }
 
 func rsyncCheck(ctx context.Context, label, sshHost string, runner sshexec.Runner) Check {
