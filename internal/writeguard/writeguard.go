@@ -42,7 +42,8 @@ type Gate struct {
 	closed  bool
 	next    int
 	running map[int]context.CancelCauseFunc
-	writes  sync.WaitGroup
+	// idle is closed when the last running write ends; nil while nobody waits.
+	idle chan struct{}
 }
 
 // NewGate returns an open gate.
@@ -61,13 +62,15 @@ func (g *Gate) enter(ctx context.Context) (context.Context, func(), error) {
 	id := g.next
 	g.next++
 	g.running[id] = cancel
-	g.writes.Add(1)
 	return ctx, func() {
 		g.mu.Lock()
 		delete(g.running, id)
+		if len(g.running) == 0 && g.idle != nil {
+			close(g.idle)
+			g.idle = nil
+		}
 		g.mu.Unlock()
 		cancel(nil)
-		g.writes.Done()
 	}, nil
 }
 
@@ -79,12 +82,18 @@ func (g *Gate) Close(ctx context.Context) error {
 	for _, cancel := range g.running {
 		cancel(errGateClosed)
 	}
+	if len(g.running) == 0 {
+		g.mu.Unlock()
+		return nil
+	}
+	if g.idle == nil {
+		g.idle = make(chan struct{})
+	}
+	idle := g.idle
 	g.mu.Unlock()
 
-	done := make(chan struct{})
-	go func() { g.writes.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-idle:
 		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("running sync did not stop: %w", ctx.Err())
