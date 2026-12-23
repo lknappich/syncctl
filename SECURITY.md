@@ -35,6 +35,7 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
+| `sudo -n rsync` | secondary (local) | Start the pull so that it can switch to the data's account (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
 | `sudo grep` | both | Read root-owned secrets.yml for db_key_base parity check |
 | `sudo -n cat /etc/gitlab/gitlab-secrets.json` | primary + secondaries | Read gitlab-secrets.json for whole-file secrets parity check in `doctor` (`internal/secretsparity`) |
 
@@ -56,7 +57,13 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
 syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
+syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
 ```
+
+The `rsync` rule is root access for the `syncctl` account: `rsync` can
+write any file and run any program it is given with `-e`, and a sudoers
+wildcard cannot restrict either. Protect that account accordingly. The
+same `/usr/bin/rsync *` rule is what the primary needs for its side.
 
 The `cat` rule must be an exact-argument rule as shown. Never use a
 wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
@@ -74,6 +81,33 @@ is never written to disk, logged, or printed; only per-key digests under
 a random per-run HMAC key are compared and only key paths are reported.
 Memory wiping is best effort: Go strings and decoder internals cannot be
 zeroed.
+
+### What the local rsync runs as
+
+The `git` account on the secondary gets no sudo rights, but it can write
+the parents of the directories `syncctl` fills, and so could put a symlink
+in their place. The local file access therefore never happens as root,
+whether `syncctl` runs as root or not:
+
+| Part | Account |
+|---|---|
+| `rsync` startup, until the transport is started | root |
+| `ssh` to the primary | the invoking user (`setpriv`, no sudoers rule needed), with its keys and `known_hosts` |
+| Creating, writing and deleting local files, including resolving the destination path | `git` for repositories and `fs_paths`, `registry` for the registry path (`--copy-as`) |
+| `rsync` on the primary (`sudo rsync`) | root, reading only |
+
+The account names are fixed to the Omnibus defaults and are never derived
+from the file system. A directory that account cannot write is reported as
+drift. `--copy-as` needs `rsync` 3.2.0 or later on the secondary; older
+versions reject the option and copy nothing.
+
+A symlink can still redirect a pull to anything else its account can
+write. For the registry path this means `git` could make `syncctl`
+overwrite or delete files owned by `registry`.
+
+On the primary, `rsync` reads as root, so an account that can put a
+symlink in place of a source directory there can have other files copied
+to the secondary.
 
 ### Host key verification
 
