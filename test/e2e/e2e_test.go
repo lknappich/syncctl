@@ -318,6 +318,85 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	step("git_repo_owned_by_git", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		if repoRel == "" {
+			t.Skip("no repository path from seed")
+		}
+		repo := reposDir + "/" + repoRel
+		out := mustExec(t, ctx, secondary, "", "stat", "-c", "%U:%G", repo, repo+"/HEAD")
+		if got := strings.Fields(out); len(got) != 2 || got[0] != "git:git" || got[1] != "git:git" {
+			t.Fatalf("owner of %s and its HEAD = %q, want git:git", repo, got)
+		}
+	})
+
+	// The account owning GitLab's data can replace a directory below it with a
+	// symlink. The sweep must then not write or delete where root could.
+	step("sync_refuses_planted_symlink", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		const victim = "/var/opt/syncctl-e2e-victim"
+		saved := reposDir + ".syncctl-e2e-saved"
+		t.Cleanup(func() {
+			mustExec(t, ctx, secondary, "", "sh", "-c",
+				"if [ -d "+saved+" ]; then rm -f "+reposDir+" && mv "+saved+" "+reposDir+"; fi; rm -rf "+victim)
+		})
+		mustExec(t, ctx, secondary, "", "sh", "-c",
+			"mkdir -m 755 "+victim+" && touch "+victim+"/sentinel && mv "+reposDir+" "+saved+
+				" && ln -s "+victim+" "+reposDir+" && chown -h git:git "+reposDir)
+
+		out, err := syncctl(ctx, "syncctl", "sync")
+		if err != nil {
+			t.Fatalf("sync: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "[DRIFT] git_rsync") || !strings.Contains(out, "Permission denied") {
+			t.Errorf("git_rsync was not refused:\n%s", out)
+		}
+		if got := strings.TrimSpace(mustExec(t, ctx, secondary, "", "ls", "-A", victim)); got != "sentinel" {
+			t.Errorf("symlink target was changed, now holds %q", got)
+		}
+	})
+
+	// A cancelled sync must leave neither the root rsync behind sudo nor its ssh
+	// running. The sparse file keeps the primary busy with checksums for far
+	// longer than the wait here.
+	step("sync_stops_when_cancelled", false, func(t *testing.T) {
+		skipIfKnown(t, known)
+		large := reposDir + "/syncctl-e2e-large"
+		t.Cleanup(func() {
+			mustExec(t, ctx, primary, "", "rm", "-f", large)
+			mustExec(t, ctx, secondary, "", "sh", "-c", "pkill -x rsync; true")
+		})
+		mustExec(t, ctx, primary, "", "sh", "-c", "truncate -s 1T "+large+" && chown git:git "+large)
+
+		synced := make(chan string, 1)
+		go func() {
+			out, _ := syncctl(ctx, "syncctl", "sync")
+			synced <- out
+		}()
+		rsyncs := func() string {
+			out, _ := dexec(ctx, secondary, "", nil, "sh", "-c",
+				"ps -eo pid,ruser,euser,suser,pgid,sid,args | grep -E '[r]sync|[s]udo'")
+			return strings.TrimSpace(out)
+		}
+		poll(t, 30*time.Second, 200*time.Millisecond, "the git rsync to connect", func() (bool, string) {
+			out := rsyncs()
+			return strings.Contains(out, "rsync --server"), out
+		})
+		time.Sleep(2 * time.Second)
+		t.Logf("before:\n%s", rsyncs())
+
+		mustExec(t, ctx, secondary, "syncctl", "pkill", "-TERM", "-x", "syncctl")
+		select {
+		case out := <-synced:
+			t.Logf("sync:\n%s", out)
+		case <-time.After(5 * time.Second):
+			t.Errorf("sync still runs 5s after it was cancelled")
+		}
+		if left := rsyncs(); left != "" {
+			t.Errorf("rsync still runs after the cancel:\n%s", left)
+		}
+	})
+
 	step("sync_postgres_reports_lag", false, func(t *testing.T) {
 		skipIfKnown(t, known)
 		if !strings.Contains(syncOut, "[OK] postgres") {

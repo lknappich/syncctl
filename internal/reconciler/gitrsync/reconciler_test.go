@@ -3,11 +3,13 @@ package gitrsync
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/lknappich/syncctl/internal/config"
 	"github.com/lknappich/syncctl/internal/localcmd"
+	"github.com/lknappich/syncctl/internal/rsyncpull"
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
@@ -154,6 +156,7 @@ func TestReconcileBuildsCorrectArgs(t *testing.T) {
 	r := New(&config.SiteConfig{SSHHost: "p:22", Git: config.GitStorage{ReposPath: "/src"}},
 		&config.SiteConfig{Git: config.GitStorage{ReposPath: "/dst"}}, "", false, sshexec.Config{})
 	r = r.WithRunner(runner)
+	r.self = rsyncpull.Identity{UID: 0}
 	_ = r.Reconcile(context.Background())
 	if len(runner.calls) != 1 {
 		t.Fatalf("calls = %d, want 1", len(runner.calls))
@@ -207,5 +210,42 @@ func TestNameIsQualifiedOnlyWhenSiteGiven(t *testing.T) {
 		&config.SiteConfig{Name: "secondary-us"}, "secondary-us", false, sshexec.Config{})
 	if got := qualified.Name(); got != "git_rsync@secondary-us" {
 		t.Errorf("Name() = %q, want git_rsync@secondary-us", got)
+	}
+}
+
+// syncctl runs unprivileged on the secondary, so the local receiver needs
+// sudo; --rsync-path only reaches the primary.
+func TestReconcileUnprivilegedRunsLocalRsyncUnderSudo(t *testing.T) {
+	runner := &mockRunner{}
+	r := New(&config.SiteConfig{SSHHost: "p", Git: config.GitStorage{ReposPath: "/src"}},
+		&config.SiteConfig{Git: config.GitStorage{ReposPath: "/dst"}}, "", false, sshexec.Config{}).WithRunner(runner)
+	r.self = rsyncpull.Identity{UID: 998, GID: 997, Home: "/var/lib/syncctl"}
+	if res := r.Reconcile(context.Background()); !res.OK {
+		t.Fatalf("not OK: %s", res.Detail)
+	}
+	want := []string{
+		"-n", "rsync",
+		"-az", "--delete", "--checksum",
+		"--no-devices", "--no-specials", "--chmod=Fu-s,Fg-s",
+		"--copy-as=git",
+		"-s",
+		"-e", "setpriv --reuid=998 --regid=997 --init-groups -- env HOME=/var/lib/syncctl ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4",
+		"--rsync-path", "sudo rsync",
+		"p:/src/", "/dst/",
+	}
+	if len(runner.calls) != 1 || runner.calls[0].name != "sudo" || !reflect.DeepEqual(runner.calls[0].args, want) {
+		t.Errorf("calls = %q, want sudo %q", runner.calls, want)
+	}
+}
+
+func TestReconcileRefusesEmptyDestination(t *testing.T) {
+	runner := &mockRunner{}
+	r := New(&config.SiteConfig{SSHHost: "p", Git: config.GitStorage{ReposPath: "/src"}},
+		&config.SiteConfig{}, "", false, sshexec.Config{}).WithRunner(runner)
+	if res := r.Reconcile(context.Background()); res.OK {
+		t.Error("expected not-OK")
+	}
+	if len(runner.calls) != 0 {
+		t.Errorf("rsync ran with an empty destination: %q", runner.calls)
 	}
 }
