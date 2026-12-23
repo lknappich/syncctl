@@ -849,3 +849,139 @@ func TestPGSlotWALChecksSlotQueryError(t *testing.T) {
 func (m *mockRunner) Output(ctx context.Context, host, cmd string) ([]byte, error) {
 	return m.CombinedOutput(ctx, host, cmd)
 }
+
+// --- Version and secrets parity ---
+
+type fakeSite struct {
+	sshErr   error
+	manifest string
+	pgNum    string
+	pgErr    error
+}
+
+type fakeSites map[string]*fakeSite
+
+func (f fakeSites) CombinedOutput(_ context.Context, host, cmd string) ([]byte, error) {
+	s := f[host]
+	if s.sshErr != nil {
+		return nil, s.sshErr
+	}
+	switch {
+	case strings.Contains(cmd, "version-manifest"):
+		return []byte(s.manifest + "\n"), nil
+	}
+	return []byte("1"), nil
+}
+
+func (f fakeSites) Output(ctx context.Context, host, cmd string) ([]byte, error) {
+	return f.CombinedOutput(ctx, host, cmd)
+}
+
+func (f fakeSites) pools(opened *[]*mockPool) PoolFactory {
+	return func(_ context.Context, dsn string) (Pool, error) {
+		for host, s := range f {
+			if !strings.Contains(dsn, "@"+host+":") && !strings.Contains(dsn, "host="+host+" ") {
+				continue
+			}
+			p := &mockPool{queryRowFn: func(_ context.Context, sql string, _ ...any) Row {
+				return &mockRow{scanFn: func(dest ...any) error {
+					if s.pgErr != nil {
+						return s.pgErr
+					}
+					switch d := dest[0].(type) {
+					case *string:
+						*d = "replica"
+						if sql == "SHOW server_version_num" {
+							*d = s.pgNum
+						}
+					case *bool:
+						*d = true
+					}
+					return nil
+				}}
+			}}
+			*opened = append(*opened, p)
+			return p, nil
+		}
+		return nil, errors.New("unknown dsn")
+	}
+}
+
+func goodSite() *fakeSite {
+	return &fakeSite{
+		manifest: "gitlab-ce 18.5.1",
+		pgNum:    "160004",
+	}
+}
+
+func parityRun(t *testing.T, sites fakeSites, secondaries ...string) *Result {
+	t.Helper()
+	site := func(h string) config.SiteConfig {
+		return config.SiteConfig{Name: h, SSHHost: h, Postgres: config.PostgresConfig{Host: h, Port: 5432, DB: "d", User: "u"}}
+	}
+	cfg := &config.Config{Primary: site("pri")}
+	for _, s := range secondaries {
+		cfg.Secondaries = append(cfg.Secondaries, site(s))
+	}
+	var opened []*mockPool
+	r := RunWith(context.Background(), cfg, sites, sites.pools(&opened))
+	for i, p := range opened {
+		if !p.closed {
+			t.Errorf("pool %d left open", i)
+		}
+	}
+	return r
+}
+
+func wantCheck(t *testing.T, r *Result, name, status, detail string) {
+	t.Helper()
+	for _, c := range r.Checks {
+		if c.Name != name {
+			continue
+		}
+		if c.Status != status || !strings.Contains(c.Detail, detail) {
+			t.Errorf("%s = %s %q, want %s containing %q", name, c.Status, c.Detail, status, detail)
+		}
+		return
+	}
+	t.Errorf("check %s missing", name)
+}
+
+func TestParityChecksMatch(t *testing.T) {
+	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": goodSite()}, "sec")
+	wantCheck(t, r, "version:postgres:sec", "PASS", "16")
+	wantCheck(t, r, "version:gitlab:sec", "PASS", "18.5.1-ce")
+}
+
+func TestParityChecksMismatchPerSecondary(t *testing.T) {
+	major := goodSite()
+	major.pgNum = "150008"
+	major.manifest = "gitlab-ce 18.4.0"
+	patch := goodSite()
+	patch.manifest = "gitlab-ce 18.5.2"
+	r := parityRun(t, fakeSites{"pri": goodSite(), "a": major, "b": patch}, "a", "b")
+
+	wantCheck(t, r, "version:postgres:a", "FAIL", "mismatch")
+	wantCheck(t, r, "version:gitlab:a", "FAIL", "18.4.0")
+	wantCheck(t, r, "version:postgres:b", "PASS", "16")
+	wantCheck(t, r, "version:gitlab:b", "WARN", "patch")
+}
+
+func TestParityChecksUnreachableSecondary(t *testing.T) {
+	down := goodSite()
+	down.sshErr = errors.New("conn refused")
+	down.pgErr = errors.New("dial refused")
+	r := parityRun(t, fakeSites{"pri": goodSite(), "sec": down, "ok": goodSite()}, "sec", "ok")
+	wantCheck(t, r, "version:postgres:sec", "WARN", "see pg:secondary:sec:control")
+	wantCheck(t, r, "version:gitlab:sec", "WARN", "see ssh:secondary:sec")
+	wantCheck(t, r, "version:postgres:ok", "PASS", "16")
+}
+
+func TestParityChecksUnreachablePrimary(t *testing.T) {
+	down := goodSite()
+	down.sshErr = errors.New("conn refused")
+	down.pgErr = errors.New("dial refused")
+	r := parityRun(t, fakeSites{"pri": down, "sec": goodSite()}, "sec")
+	wantCheck(t, r, "version:postgres:sec", "WARN", "see pg:primary:control")
+	wantCheck(t, r, "version:gitlab:sec", "WARN", "see ssh:primary")
+}

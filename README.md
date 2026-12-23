@@ -23,7 +23,7 @@ clean-room, independent implementation licensed under Apache-2.0.
 | API validator | ✅ | Optional observational count-diff between primary/secondary |
 | Webhook receiver | ✅ | Immediate per-project sync with debouncing + concurrency cap |
 | Failover | ✅ | Health-check loop + human-gated promotion + role-swap |
-| Doctor | ✅ | Prerequisite checks (SSH, PG, replication, db_key_base, tools) |
+| Doctor | ✅ | Prerequisite checks (SSH, PG, replication, db_key_base, version parity, tools) |
 | Init wizard | ✅ | Interactive `syncctl init` config generator |
 | Runbook | ✅ | Markdown runbook generation from config |
 | SLA report | ✅ | RPO/RTO summary from Prometheus metrics |
