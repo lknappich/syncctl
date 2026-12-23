@@ -14,6 +14,7 @@ import (
 	"github.com/lknappich/syncctl/internal/localcmd"
 	"github.com/lknappich/syncctl/internal/metrics"
 	"github.com/lknappich/syncctl/internal/reconciler"
+	"github.com/lknappich/syncctl/internal/rsyncpull"
 	"github.com/lknappich/syncctl/internal/sshexec"
 )
 
@@ -28,6 +29,7 @@ type Reconciler struct {
 	sshCfg  sshexec.Config
 	dryRun  bool
 	runner  localcmd.Runner
+	self    rsyncpull.Identity
 }
 
 // New creates a git rsync reconciler from a primary/secondary config pair.
@@ -40,6 +42,7 @@ func New(primary, secondary *config.SiteConfig, site string, dryRun bool, sshCfg
 		sshCfg:  sshCfg,
 		dryRun:  dryRun,
 		runner:  localcmd.Default,
+		self:    rsyncpull.Self(),
 	}
 }
 
@@ -56,9 +59,7 @@ func (r *Reconciler) Name() string { return reconciler.QualifyName(name, r.site)
 
 // Reconcile runs rsync over SSH from primary to secondary, with
 // --delete --checksum to ensure the destination is an exact mirror.
-// The remote side uses "sudo rsync" to read git-owned files.
-// The local side also uses sudo (via rsync-path on the receiver) to
-// write into git-owned directories.
+// rsyncpull.Identity.Command describes how each side gets its privileges.
 func (r *Reconciler) Reconcile(ctx context.Context) reconciler.Result {
 	start := time.Now()
 	ep, err := sshexec.ParseEndpoint(r.sshHost)
@@ -71,24 +72,19 @@ func (r *Reconciler) Reconcile(ctx context.Context) reconciler.Result {
 		metrics.DriftTotal.WithLabelValues(name, "critical").Inc()
 		return reconciler.Result{OK: false, Detail: err.Error(), Remaining: 1}
 	}
-	args := []string{
-		"-az", "--delete", "--checksum",
-		// -s stops the remote shell from expanding the path, so a
-		// repos_path
-		// containing spaces or glob characters is taken literally.
-		"-s",
-		"-e", sshCmd,
-		"--rsync-path", "sudo rsync",
+	cmd, args, err := r.self.Command(rsyncpull.Spec{
+		SSHCommand:  sshCmd,
+		Destination: ep.Destination(),
+		Source:      r.srcPath,
+		Target:      r.dstPath,
+		DryRun:      r.dryRun,
+	})
+	if err != nil {
+		metrics.DriftTotal.WithLabelValues(name, "critical").Inc()
+		return reconciler.Result{OK: false, Detail: err.Error(), Remaining: 1}
 	}
-	if r.dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args,
-		fmt.Sprintf("%s:%s/", ep.Destination(), r.srcPath),
-		r.dstPath+"/",
-	)
 
-	out, err := localcmd.RunWith(ctx, r.runner, "rsync", args, nil)
+	out, err := localcmd.RunWith(ctx, r.runner, cmd, args, nil)
 	elapsed := time.Since(start)
 	metrics.SyncDurationSeconds.WithLabelValues(r.Name(), errResult(err)).Observe(elapsed.Seconds())
 	if err != nil {
