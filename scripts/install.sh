@@ -6,8 +6,11 @@
 #   sudo bash install.sh --archive FILE   a local release archive (offline)
 #
 # Re-running it updates the binary and the unit and restarts the service
-# if anything changed. It never runs `syncctl pg setup` and never touches
-# another host.
+# if anything changed. A failed update leaves the old version in place: a
+# new binary that rejects the config is never installed, and if the
+# service does not stay up after the restart, the previous binary and unit
+# (kept as *.prev) are restored. A stopped service is not started.
+# It never runs `syncctl pg setup` and never touches another host.
 set -euo pipefail
 
 REPO=lknappich/syncctl
@@ -20,6 +23,12 @@ KNOWN_HOSTS=$ETC_DIR/known_hosts
 SVC_USER=syncctl
 SVC_HOME=/var/lib/syncctl
 TMP=""
+# How long a restarted service must stay up to count as healthy. Longer
+# than the unit's RestartSec, so a crash and its restart both fall inside.
+HEALTH_SECONDS=20
+# Set while the files on disk are newer than what is known to work.
+UPDATE_PENDING=""
+UPDATE_STOPPED=""
 
 say() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -29,7 +38,7 @@ die() {
 }
 
 usage() {
-	sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]:-$0}"
+	sed -n '2,13s/^# \{0,1\}//p' "${BASH_SOURCE[0]:-$0}"
 }
 
 goarch() {
@@ -45,7 +54,7 @@ preflight() {
 	[[ $(id -u) -eq 0 ]] || die "run as root: sudo bash install.sh"
 	[[ $(uname -s) == Linux ]] || die "only Linux is supported"
 	[[ -d /run/systemd/system ]] || die "systemd is not running on this host"
-	for c in ssh ssh-keygen rsync git tar sha256sum install runuser; do
+	for c in ssh ssh-keygen rsync git tar sha256sum install runuser systemd-run; do
 		command -v "$c" >/dev/null || missing+=("$c")
 	done
 	if [[ $need_download == yes ]]; then
@@ -116,6 +125,115 @@ install_if_changed() {
 	install -m "$mode" "$src" "$dest.new"
 	mv -f "$dest.new" "$dest"
 	echo changed
+}
+
+# copy_file SRC DEST replaces DEST atomically, keeping SRC's mode.
+copy_file() {
+	cp -p "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+
+# check_config BINARY runs BINARY's config-validate as the service would
+# run it: systemd reads the env file and switches user, so nothing from
+# the admin's shell can make a config pass that the service would reject.
+check_config() {
+	systemd-run --quiet --pipe --wait --collect \
+		-p "User=$SVC_USER" -p "Group=$SVC_USER" -p "EnvironmentFile=$ENV_FILE" \
+		"$1" config-validate -c "$CONFIG" </dev/null
+}
+
+# is_configured is true when a disabled install already has what a config
+# check needs. A config the service user cannot read yet is left to
+# configure, which fixes its mode and validates it.
+is_configured() {
+	[[ -f $CONFIG && -f $ENV_FILE ]] && runuser -u "$SVC_USER" -- test -r "$CONFIG"
+}
+
+# The new binary is checked next to its destination: the service user
+# cannot reach the root-only temp dir, and /tmp may be mounted noexec.
+check_new_binary() {
+	local new=$1
+	install -m 0755 "$new" "$BIN.new"
+	if ! check_config "$BIN.new"; then
+		rm -f "$BIN.new"
+		die "the new binary did not accept $CONFIG (see above); nothing was changed"
+	fi
+}
+
+# service_stays_up watches a freshly started service. With
+# Restart=on-failure a crash shows as activating, or as a higher
+# NRestarts once systemd has started it again.
+service_stays_up() {
+	local restarts i
+	restarts=$(systemctl show -p NRestarts --value syncctl)
+	for ((i = 0; i < HEALTH_SECONDS; i++)); do
+		sleep 1
+		[[ $(systemctl show -p ActiveState --value syncctl) == active ]] || return 1
+		[[ $(systemctl show -p NRestarts --value syncctl) == "$restarts" ]] || return 1
+	done
+}
+
+# roll_back restores the previous binary and unit, and restarts the
+# service unless it was stopped. It fails if that does not stay up.
+roll_back() {
+	UPDATE_PENDING=""
+	if ! { copy_file "$BIN.prev" "$BIN" && copy_file "$UNIT.prev" "$UNIT"; }; then
+		die "could not restore the previous version; copy $BIN.prev and $UNIT.prev back by hand"
+	fi
+	systemctl daemon-reload
+	[[ -z $UPDATE_STOPPED ]] || return 0
+	systemctl restart syncctl && service_stays_up
+}
+
+# update_service SRC_DIR updates an enabled install, or leaves it as it was.
+update_service() {
+	local new=$1/syncctl unit=$1/deploy/syncctl.service state since old
+	if cmp -s "$new" "$BIN" && cmp -s "$unit" "$UNIT"; then
+		say "already up to date"
+		return
+	fi
+	state=$(systemctl is-active syncctl 2>/dev/null || true)
+	[[ $state != inactive && $state != deactivating ]] || UPDATE_STOPPED=yes
+	cmp -s "$new" "$BIN" || check_new_binary "$new"
+
+	old=$("$BIN" version 2>/dev/null | head -n1) || old="the previous version"
+	copy_file "$BIN" "$BIN.prev"
+	copy_file "$UNIT" "$UNIT.prev"
+	UPDATE_PENDING=yes
+	install_if_changed "$new" "$BIN" 0755 >/dev/null
+	install_if_changed "$unit" "$UNIT" 0644 >/dev/null
+	say "installed $("$BIN" version 2>/dev/null | head -n1)"
+	systemctl daemon-reload
+
+	if [[ -n $UPDATE_STOPPED ]]; then
+		UPDATE_PENDING=""
+		say "syncctl was stopped before the update and is left stopped; start it with: systemctl start syncctl"
+		return
+	fi
+	since=$(date +%s)
+	if systemctl restart syncctl && service_stays_up; then
+		UPDATE_PENDING=""
+		say "restarted the syncctl service"
+		return
+	fi
+	warn "the updated service did not stay up; its log:"
+	journalctl -u syncctl --since "@$since" -n 30 --no-pager >&2 || true
+	say "restoring the previous version"
+	roll_back ||
+		die "update failed; $old is restored but does not stay up either, see: journalctl -u syncctl"
+	die "update failed; $old is running again"
+}
+
+# cleanup also undoes an update that was interrupted before the new
+# version had proven itself.
+cleanup() {
+	if [[ -n $UPDATE_PENDING ]]; then
+		set +e
+		trap '' INT TERM HUP
+		warn "the update was interrupted; restoring the previous version"
+		roll_back || warn "the previous version does not stay up, see: journalctl -u syncctl"
+	fi
+	rm -f "$BIN.new" "$UNIT.new" "$BIN.prev.new" "$UNIT.prev.new"
+	rm -rf "$TMP"
 }
 
 ensure_user() {
@@ -302,7 +420,7 @@ configure() {
 }
 
 main() {
-	local version="" archive="" changed=""
+	local version="" archive=""
 	while (($#)); do
 		case $1 in
 		--version) version=${2:?--version needs a value such as v1.3.0}; shift 2 ;;
@@ -315,7 +433,7 @@ main() {
 
 	preflight "$([[ -z $archive ]] && echo yes || echo no)"
 	TMP=$(mktemp -d)
-	trap 'rm -rf "$TMP"' EXIT
+	trap cleanup EXIT
 
 	if [[ -n $archive ]]; then
 		[[ -f $archive ]] || die "no such archive: $archive"
@@ -329,17 +447,16 @@ main() {
 	extract_archive "$archive" "$TMP/x"
 
 	ensure_user
-	changed+=$(install_if_changed "$TMP/x/syncctl" "$BIN" 0755)
-	changed+=$(install_if_changed "$TMP/x/deploy/syncctl.service" "$UNIT" 0644)
-	say "installed $("$BIN" version 2>/dev/null | head -n1)"
-
-	systemctl daemon-reload
-	if systemctl is-enabled --quiet syncctl 2>/dev/null; then
-		if [[ -n $changed ]]; then
-			systemctl restart syncctl
-			say "restarted the syncctl service"
-		fi
+	if systemctl is-enabled --quiet syncctl 2>/dev/null && [[ -f $BIN ]]; then
+		update_service "$TMP/x"
 	else
+		if is_configured && ! cmp -s "$TMP/x/syncctl" "$BIN"; then
+			check_new_binary "$TMP/x/syncctl"
+		fi
+		install_if_changed "$TMP/x/syncctl" "$BIN" 0755 >/dev/null
+		install_if_changed "$TMP/x/deploy/syncctl.service" "$UNIT" 0644 >/dev/null
+		say "installed $("$BIN" version 2>/dev/null | head -n1)"
+		systemctl daemon-reload
 		configure || true
 	fi
 
