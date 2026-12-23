@@ -204,3 +204,133 @@ func TestPostFailoverRunbookMentionsRegistryReadOnly(t *testing.T) {
 		t.Fatalf("runbook:\n%s", out.String())
 	}
 }
+
+// A run that fails before the promotion is completed by repeating it; one
+// that fails after it needs --resume, and says so.
+func TestPromoteResumesAfterAFailureAtEachStep(t *testing.T) {
+	for _, tc := range []struct {
+		failOn   string
+		promoted bool // whether the first run got past the promotion
+	}{
+		{"pg_is_in_recovery", false},
+		{"stop puma", false},
+		{"stop sidekiq", false},
+		{"pg_ctl promote", false},
+		{"start sidekiq", true},
+		{cmdStart, true},
+	} {
+		t.Run(tc.failOn, func(t *testing.T) {
+			f := newStandby()
+			f.failOn = tc.failOn
+			fc := drillController(f)
+			err := fc.Promote(context.Background(), "s")
+			if err == nil {
+				t.Fatal("first run: expected a failure")
+			}
+			if tc.promoted {
+				const next = "syncctl failover --secondary s --yes --resume"
+				if !strings.Contains(err.Error(), next) {
+					t.Fatalf("error does not name %q: %v", next, err)
+				}
+				fc.SetResume(true)
+			}
+			f.cmds = nil
+			if err := fc.Promote(context.Background(), "s"); err != nil {
+				t.Fatalf("second run: %v", err)
+			}
+			got := f.mutations()
+			if f.inRecovery || f.timeline != 2 || got[len(got)-1] != cmdStart {
+				t.Fatalf("not promoted and started: %+v, %q", f, got)
+			}
+		})
+	}
+}
+
+// Running again on a site that is already serving must not stop anything.
+func TestResumeOfAPromotedSecondaryStopsNothingAndDoesNotPromote(t *testing.T) {
+	f := &fakeSites{timeline: 2}
+	fc := drillController(f)
+	fc.SetResume(true)
+	if err := fc.Promote(context.Background(), "s"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"sudo gitlab-ctl start sidekiq", cmdStart}
+	if got := f.mutations(); !slices.Equal(got, want) {
+		t.Fatalf("commands = %q, want %q", got, want)
+	}
+}
+
+// After A->B and a failback to A, B can still run standalone on timeline 2
+// with stale data. Nothing distinguishes it from a half-finished failover, so
+// only the operator can say which it is.
+func TestPromoteRefusesAWritableSecondaryWithoutResume(t *testing.T) {
+	for name, force := range map[string]bool{"plain": false, "with --force": true} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSites{timeline: 2}
+			fc := drillController(f)
+			fc.SetForce(force)
+			err := fc.Promote(context.Background(), "s")
+			want := "syncctl failover --secondary s --yes --resume"
+			if force {
+				want = "syncctl failover --secondary s --yes --force --resume"
+			}
+			if err == nil || !strings.Contains(err.Error(), "not in recovery") || !strings.Contains(err.Error(), want) {
+				t.Fatalf("err = %v", err)
+			}
+			if got := f.mutations(); len(got) != 0 {
+				t.Fatalf("changed %q", got)
+			}
+		})
+	}
+}
+
+func TestAutoFailoverRefusesAWritableSecondary(t *testing.T) {
+	f := &fakeSites{timeline: 2}
+	fc := drillController(f)
+	fc.autoPromote(context.Background())
+	if got := f.mutations(); len(got) != 0 {
+		t.Fatalf("changed %q", got)
+	}
+	if fc.promotion.Load() != promotionFailed {
+		t.Fatalf("promotion state = %d, want failed", fc.promotion.Load())
+	}
+}
+
+// Not in recovery on timeline 1 is a server that never was a replica, for
+// example one that `pg setup` has not run on. --resume does not accept it.
+func TestPromoteRefusesAServerThatWasNeverAStandby(t *testing.T) {
+	for _, resume := range []bool{false, true} {
+		f := &fakeSites{timeline: 1}
+		fc := drillController(f)
+		fc.SetResume(resume)
+		err := fc.Promote(context.Background(), "s")
+		if err == nil || !strings.Contains(err.Error(), "never") {
+			t.Fatalf("resume=%t: err = %v", resume, err)
+		}
+		if got := f.mutations(); len(got) != 0 {
+			t.Fatalf("resume=%t: changed %q", resume, got)
+		}
+	}
+}
+
+func TestPreconditionFailureChangesNothing(t *testing.T) {
+	for name, breakIt := range map[string]func(*fakeSites, *Controller){
+		"primary still up": func(_ *fakeSites, fc *Controller) {
+			fc.primaryDown.Store(false)
+			fc.healthURLs = nil
+		},
+		"secondary postgres unreadable": func(f *fakeSites, _ *Controller) { f.failOn = "pg_is_in_recovery" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newStandby()
+			fc := drillController(f)
+			breakIt(f, fc)
+			if err := fc.Promote(context.Background(), "s"); err == nil {
+				t.Fatal("expected an error")
+			}
+			if got := f.mutations(); len(got) != 0 {
+				t.Fatalf("changed %q", got)
+			}
+		})
+	}
+}

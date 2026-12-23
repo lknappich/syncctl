@@ -82,10 +82,16 @@ Rehearse it first with --dry-run in place of --yes. If the primary is
 still answering health checks and you are promoting deliberately, add
 --force — that is the split-brain case, so be sure.
 
-The command stops Puma and Sidekiq on the secondary, runs pg_ctl promote
+The command checks that the secondary is a standby, stops Puma and
+Sidekiq there, runs pg_ctl promote
 while PostgreSQL keeps running, waits until ` + "`pg_is_in_recovery()`" + ` is
-false, and starts GitLab. If it fails part way, fix the cause and run it
-again: it is safe to run again.
+false, and starts GitLab. If it fails before the promotion, fix the cause
+and run the same command again. If it fails after it, add --resume; the
+error prints the full command.
+
+Without --resume a secondary that is already writable is refused: it may be
+left over from an earlier failover and hold stale data. Use --resume only
+when you know that the previous run on that secondary stopped halfway.
 
 ### Registry read-only mode
 

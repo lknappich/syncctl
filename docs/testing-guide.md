@@ -235,7 +235,8 @@ This will:
 4. Start GitLab on the secondary.
 5. Print a post-failover runbook.
 
-If a step fails, fix the cause and run the same command again.
+If a step fails, fix the cause and run the same command again. If the
+promotion had already happened, add `--resume`; the error says so.
 
 After failover, the secondary is now the primary. Verify:
 - The web UI loads on the secondary's URL.

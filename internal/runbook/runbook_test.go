@@ -268,7 +268,7 @@ func TestRunbookExplainsRegistryReadOnly(t *testing.T) {
 	if err := Generate(&buf, cfg); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"registry['storage']", "'readonly' => { 'enabled' => true }", "gitlab-ctl reconfigure", "pg_is_in_recovery()", "safe to run again"} {
+	for _, want := range []string{"registry['storage']", "'readonly' => { 'enabled' => true }", "gitlab-ctl reconfigure", "pg_is_in_recovery()", "--resume", "stale data"} {
 		if !strings.Contains(buf.String(), want) {
 			t.Errorf("runbook does not mention %q", want)
 		}

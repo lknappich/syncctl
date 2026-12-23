@@ -34,6 +34,7 @@ type Controller struct {
 	autoFailover  bool
 	dryRun        bool
 	force         bool
+	resume        bool
 	wipePGData    bool
 	client        *http.Client
 	out           io.Writer
@@ -97,6 +98,12 @@ func New(cfg *config.Config, dryRun bool) *Controller {
 // checks. Split-brain territory; the caller is expected to have gated
 // this behind an explicit operator flag.
 func (c *Controller) SetForce(force bool) { c.force = force }
+
+// SetResume accepts a secondary that is already writable, to finish a run
+// that stopped after the promotion. Only an operator can know that: the
+// server may just as well be left over from an earlier failover, with stale
+// data. Auto-failover never sets it.
+func (c *Controller) SetResume(resume bool) { c.resume = resume }
 
 // SetWipePGData permits `adopt-as-secondary` to delete the old
 // primary's PostgreSQL data directory before re-basing it. Destructive
@@ -173,7 +180,7 @@ func (c *Controller) autoPromote(ctx context.Context) {
 		c.promotion.Store(promotionFailed)
 		log.Error().Err(err).Str("secondary", target).Msgf(
 			"auto-failover failed; it will not retry until the primary recovers and fails again; "+
-				"to retry now run `syncctl failover --secondary %s --yes`", shellquote.Quote(target))
+				"to retry now run `syncctl failover --secondary %s --yes`, or the command in the error if it names one", shellquote.Quote(target))
 		return
 	}
 	c.promotion.Store(promotionDone)
@@ -260,6 +267,8 @@ func (c *Controller) IsPrimaryDown() bool { return c.primaryDown.Load() }
 // Steps:
 //  1. Verify primary is down (if not auto, warn).
 //  2. Stop Puma and Sidekiq on the secondary; PostgreSQL keeps running.
+//     Skipped, like step 3, when resuming on an already promoted secondary,
+//     so that the new primary is not taken down.
 //  3. pg_ctl promote, then wait until PostgreSQL has left recovery.
 //  4. Disable read-only mode.
 //  5. Start GitLab on secondary.
@@ -279,14 +288,20 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 
 	steps := c.promotionSteps(secondary)
 
+	promoting := false
 	for _, step := range steps {
 		log.Info().Str("step", step.name).Msg("failover step")
 		if c.dryRun {
 			_, _ = fmt.Fprintf(c.out, "[dry-run] step: %s\n", step.name)
 			continue
 		}
+		promoting = promoting || step.name == stepPromote
 		if err := step.fn(ctx); err != nil {
 			log.Error().Err(err).Str("step", step.name).Msg("failover step failed")
+			if promoting {
+				return fmt.Errorf("step %q: %w\nPostgreSQL may already be promoted. Fix the cause, then continue with: %s",
+					step.name, err, c.resumeCommand(secondaryName))
+			}
 			return fmt.Errorf("step %q: %w", step.name, err)
 		}
 	}
@@ -295,6 +310,16 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 		Msg("failover complete — secondary is now primary")
 	c.printPostFailoverRunbook(secondary)
 	return nil
+}
+
+// resumeCommand keeps --force when it was given: without it the same run
+// would be refused while the primary still answers.
+func (c *Controller) resumeCommand(secondaryName string) string {
+	cmd := "syncctl failover --secondary " + shellquote.Quote(secondaryName) + " --yes"
+	if c.force {
+		cmd += " --force"
+	}
+	return cmd + " --resume"
 }
 
 func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
@@ -337,8 +362,16 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionStep {
 	return []promotionStep{
 		{"verify primary down", c.verifyPrimaryDown},
+		{"verify secondary postgres state", func(ctx context.Context) error {
+			_, err := c.secondaryState(ctx, secondary)
+			return err
+		}},
 		{"verify db_key_base parity", c.verifyDBKeyParity(secondary)},
 		{"stop application services on secondary", func(ctx context.Context) error {
+			st, err := c.secondaryState(ctx, secondary)
+			if err != nil || !st.InRecovery {
+				return err
+			}
 			for _, svc := range []string{"puma", "sidekiq"} {
 				if err := c.sshSecondary(ctx, secondary.SSHHost, "sudo gitlab-ctl stop "+svc); err != nil {
 					return err
@@ -346,7 +379,7 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 			}
 			return nil
 		}},
-		{"promote postgres", func(ctx context.Context) error {
+		{stepPromote, func(ctx context.Context) error {
 			return c.promotePostgres(ctx, secondary)
 		}},
 		{"disable read-only mode", func(ctx context.Context) error {
@@ -362,6 +395,15 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 // accepts writes. -W leaves the waiting to us: pg_ctl's own wait exits
 // nonzero after 60s although the promotion may still be replaying WAL.
 func (c *Controller) promotePostgres(ctx context.Context, secondary *config.SiteConfig) error {
+	st, err := c.secondaryState(ctx, secondary)
+	if err != nil {
+		return err
+	}
+	if !st.InRecovery {
+		log.Warn().Str("secondary", secondary.Name).Uint32("timeline", st.Timeline).
+			Msg("--resume: PostgreSQL is already promoted; not promoting again, finishing the remaining steps")
+		return nil
+	}
 	if err := c.sshSecondary(ctx, secondary.SSHHost,
 		"sudo -u gitlab-psql /opt/gitlab/embedded/bin/pg_ctl promote -W -D "+
 			shellquote.Quote(remotePGData)); err != nil {
@@ -386,6 +428,30 @@ func (c *Controller) promotePostgres(ctx context.Context, secondary *config.Site
 		case <-time.After(c.promotePoll):
 		}
 	}
+}
+
+// secondaryState reads the replication role of the secondary being
+// promoted. A server outside recovery is refused unless the operator asked to
+// resume, and even then only if its timeline shows a promotion: a cluster
+// that was never a replica is also outside recovery.
+func (c *Controller) secondaryState(ctx context.Context, secondary *config.SiteConfig) (pgstate.State, error) {
+	st, err := pgstate.Query(ctx, c.remote, secondary.SSHHost, secondary.Postgres.Port)
+	switch {
+	case err != nil:
+		return st, fmt.Errorf("%w (check that PostgreSQL is running there, `sudo gitlab-ctl start postgresql`, "+
+			"and that the psql sudoers rule from SECURITY.md is installed)", err)
+	case st.InRecovery:
+		return st, nil
+	case st.Timeline < 2:
+		return st, fmt.Errorf("PostgreSQL on %s is not in recovery and was never promoted: "+
+			"it is not a replica of the primary, so there is nothing to promote", secondary.SSHHost)
+	case !c.resume:
+		return st, fmt.Errorf("PostgreSQL on %s is not in recovery (timeline %d): it is already writable. "+
+			"It may be left over from an earlier failover and hold stale data. "+
+			"Only if a previous `syncctl failover` run for this secondary stopped halfway, continue with: %s",
+			secondary.SSHHost, st.Timeline, c.resumeCommand(secondary.Name))
+	}
+	return st, nil
 }
 
 // AdoptAsSecondary converts the old primary into a secondary of the new
@@ -454,6 +520,8 @@ func (c *Controller) AdoptAsSecondary(ctx context.Context, oldPrimarySSH, newPri
 	log.Info().Msg("role-swap complete — old primary is now a secondary")
 	return nil
 }
+
+const stepPromote = "promote postgres"
 
 type promotionStep struct {
 	name string

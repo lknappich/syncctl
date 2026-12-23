@@ -534,6 +534,7 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	var secondaryName string
 	var confirm bool
 	var force bool
+	var resume bool
 	cmd := &cobra.Command{
 		Use:           "failover",
 		Short:         "Promote a secondary to primary (human-gated)",
@@ -558,6 +559,7 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 			defer cancel()
 			fc := failover.New(cfg, g.dryRun)
 			fc.SetForce(force)
+			fc.SetResume(resume)
 			return fc.Promote(ctx, target)
 		},
 	}
@@ -566,6 +568,8 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&confirm, "yes", false, "confirm failover (required without --dry-run)")
 	cmd.Flags().BoolVar(&force, "force", false,
 		"promote even if the primary still answers health checks (risks split-brain)")
+	cmd.Flags().BoolVar(&resume, "resume", false,
+		"finish a failover that stopped after promotion: accept a secondary that is already writable")
 	return cmd
 }
 
