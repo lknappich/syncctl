@@ -98,8 +98,10 @@ upgrades GitLab. Rehearse it on a copy of your pair first. Steps marked
     syncctl doctor -c config.yaml
     ```
 
-    Doctor does not compare GitLab or PostgreSQL versions. Compare the output
-    of steps 4 and 5 yourself.
+    The `version:*` and `secrets:parity:*` checks must pass: they compare the
+    GitLab version, the PostgreSQL major version and `gitlab-secrets.json` of
+    both sites. Between the two upgrades, a failing `version:*` check is
+    expected.
 
 13. Check replication lag:
 
