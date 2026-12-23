@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lknappich/syncctl/internal/sudoerstest"
 )
 
 const (
@@ -116,15 +118,16 @@ func TestE2E(t *testing.T) {
 			return err == nil && out == "1", out
 		})
 
-		const sudoers = `syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
-syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
-syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
-syncctl ALL=(root) NOPASSWD: /opt/gitlab/embedded/bin/gitlab-rails runner *
-syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
-syncctl ALL=(root) NOPASSWD: /usr/bin/grep *
-syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
-`
+		// The allowlist is the one SECURITY.md documents, so the drill fails
+		// when a documented rule does not match what syncctl sends. rsync is
+		// the exception: SECURITY.md gives no safe rule for it, because the only
+		// rule that works amounts to root.
+		sudoers := strings.NewReplacer(
+			"<new-primary-host>", secondary,
+			"<new-primary-port>", "5432",
+			"<replication-user>", replicationUser,
+		).Replace(strings.Join(sudoerstest.Rules(t), "\n")) +
+			"\nsyncctl ALL=(root) NOPASSWD: /usr/bin/rsync *\n"
 		// The image's own sshd is disabled (GITLAB_DISABLE_OPENSSH) because its
 		// config only admits the git user. Ubuntu's sshd runs with its default
 		// config, and syncctl connects as an unprivileged user with a key and
@@ -283,6 +286,15 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 		}
 	})
 
+	// dbkey reports a key it may not read the same way as a wrong one.
+	step("dbkey_readable_through_sudo", false, func(t *testing.T) {
+		out, err := syncctl(ctx, "syncctl", "dbkey")
+		t.Logf("dbkey:\n%s", out)
+		if err != nil || !strings.Contains(out, "checking "+secondary+" ... OK") {
+			t.Fatalf("dbkey: %v", err)
+		}
+	})
+
 	// Both sites got the same gitlab-secrets.json, so the keys are equal
 	// however this GitLab version writes them.
 	step("dbkey_parity", false, func(t *testing.T) {
@@ -336,6 +348,9 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 			t.Fatalf("postgres reconciler not OK:\n%s", syncOut)
 		}
 	})
+
+	// The drill destroys the replication pair, so it stays last.
+	failoverDrill(t, ctx, step)
 }
 
 // checkPassed reports whether doctor printed a PASS line for the named check.

@@ -43,6 +43,9 @@ type Result struct {
 	Check   string
 	Status  Status
 	Message string
+	// Mismatch is set when both versions were read and replication or
+	// failover between them is unsafe.
+	Mismatch bool
 }
 
 // Row is the minimal subset of pgx.Row needed here.
@@ -138,9 +141,9 @@ func ComparePostgres(ctx context.Context, primary, secondary Querier) Result {
 		return fail(CheckPostgres, "secondary: %v", err)
 	}
 	if p != s {
-		return fail(CheckPostgres, "PostgreSQL major version mismatch: primary %d, secondary %d (physical replication requires the same major)", p, s)
+		return mismatch(CheckPostgres, "PostgreSQL major version mismatch: primary %d, secondary %d (physical replication requires the same major)", p, s)
 	}
-	return Result{CheckPostgres, StatusOK, fmt.Sprintf("PostgreSQL major version matches: primary %d, secondary %d", p, s)}
+	return Result{Check: CheckPostgres, Status: StatusOK, Message: fmt.Sprintf("PostgreSQL major version matches: primary %d, secondary %d", p, s)}
 }
 
 // FetchGitLabVersion reads and parses the installed GitLab version on host.
@@ -169,15 +172,15 @@ func CompareGitLab(ctx context.Context, primarySSH, secondarySSH string, runner 
 	}
 	switch {
 	case p.Major != s.Major || p.Minor != s.Minor:
-		return fail(CheckGitLab, "GitLab version mismatch: primary %s, secondary %s (major.minor must match)", p, s)
+		return mismatch(CheckGitLab, "GitLab version mismatch: primary %s, secondary %s (major.minor must match)", p, s)
 	case p.Edition != "" && s.Edition != "" && p.Edition != s.Edition:
 		return fail(CheckGitLab, "GitLab edition mismatch: primary %s, secondary %s", p, s)
 	case (p.Edition == "") != (s.Edition == ""):
-		return Result{CheckGitLab, StatusWarn, fmt.Sprintf("GitLab edition could not be compared: primary %s, secondary %s", p, s)}
+		return Result{Check: CheckGitLab, Status: StatusWarn, Message: fmt.Sprintf("GitLab edition could not be compared: primary %s, secondary %s", p, s)}
 	case p.Patch != s.Patch:
-		return Result{CheckGitLab, StatusWarn, fmt.Sprintf("GitLab patch version differs: primary %s, secondary %s", p, s)}
+		return Result{Check: CheckGitLab, Status: StatusWarn, Message: fmt.Sprintf("GitLab patch version differs: primary %s, secondary %s", p, s)}
 	}
-	return Result{CheckGitLab, StatusOK, fmt.Sprintf("GitLab version matches: primary %s, secondary %s", p, s)}
+	return Result{Check: CheckGitLab, Status: StatusOK, Message: fmt.Sprintf("GitLab version matches: primary %s, secondary %s", p, s)}
 }
 
 // Report is the set of results of a full parity check.
@@ -221,5 +224,11 @@ func Run(ctx context.Context, s Sites) Report {
 }
 
 func fail(check, format string, args ...any) Result {
-	return Result{check, StatusFail, fmt.Sprintf(format, args...)}
+	return Result{Check: check, Status: StatusFail, Message: fmt.Sprintf(format, args...)}
+}
+
+func mismatch(check, format string, args ...any) Result {
+	r := fail(check, format, args...)
+	r.Mismatch = true
+	return r
 }

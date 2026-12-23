@@ -10,6 +10,7 @@ import (
 
 	"github.com/lknappich/syncctl/internal/config"
 	pgreconciler "github.com/lknappich/syncctl/internal/reconciler/postgres"
+	"github.com/lknappich/syncctl/internal/writeguard"
 )
 
 func TestVersionCmd(t *testing.T) {
@@ -235,7 +236,7 @@ func TestBuildSiteReconcilersCoversEachSecondary(t *testing.T) {
 
 	seen := map[string]bool{}
 	for i := range cfg.Secondaries {
-		recs, err := buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[i], &pgreconciler.Reconciler{}, true)
+		recs, err := buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[i], &pgreconciler.Reconciler{}, true, writeguard.NewGate())
 		if err != nil {
 			t.Fatalf("buildSiteReconcilers[%d]: %v", i, err)
 		}
@@ -286,7 +287,7 @@ func TestSingleSecondaryKeepsUnqualifiedReconcilerNames(t *testing.T) {
 			{Name: "secondary-us", ExternalURL: "https://us.example.com", Git: config.GitStorage{ReposPath: "/repos"}},
 		},
 	}
-	recs, err := buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[0], &pgreconciler.Reconciler{}, true)
+	recs, err := buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[0], &pgreconciler.Reconciler{}, true, writeguard.NewGate())
 	if err != nil {
 		t.Fatalf("buildSiteReconcilers: %v", err)
 	}
@@ -299,7 +300,7 @@ func TestSingleSecondaryKeepsUnqualifiedReconcilerNames(t *testing.T) {
 	// Add a second secondary and the names must disambiguate.
 	cfg.Secondaries = append(cfg.Secondaries,
 		config.SiteConfig{Name: "secondary-eu", Git: config.GitStorage{ReposPath: "/repos"}})
-	recs, err = buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[0], &pgreconciler.Reconciler{}, true)
+	recs, err = buildSiteReconcilers(t.Context(), cfg, &cfg.Secondaries[0], &pgreconciler.Reconciler{}, true, writeguard.NewGate())
 	if err != nil {
 		t.Fatalf("buildSiteReconcilers: %v", err)
 	}
@@ -307,5 +308,13 @@ func TestSingleSecondaryKeepsUnqualifiedReconcilerNames(t *testing.T) {
 		if !strings.Contains(r.Name(), "@secondary-us") {
 			t.Errorf("reconciler name %q must name its site with several secondaries", r.Name())
 		}
+	}
+}
+
+// Accepting an already writable secondary is opt-in, never a default.
+func TestFailoverResumeFlagDefaultsToOff(t *testing.T) {
+	f := newFailoverCmd(&globalFlags{}).Flags().Lookup("resume")
+	if f == nil || f.DefValue != "false" {
+		t.Fatalf("resume flag = %+v", f)
 	}
 }
