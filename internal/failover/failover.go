@@ -68,6 +68,11 @@ const (
 	promotionDone
 )
 
+// errPrimaryAnswers aborts a promotion whose primary came back before
+// anything was changed.
+var errPrimaryAnswers = errors.New("the primary answers health checks again; nothing was changed " +
+	"(pass --force to promote nevertheless, which risks split-brain)")
+
 // New creates a failover controller from config.
 func New(cfg *config.Config, dryRun bool) *Controller {
 	fc := &Controller{
@@ -186,6 +191,14 @@ func (c *Controller) autoPromote(ctx context.Context) {
 	}
 	log.Error().Str("secondary", target).Msg("primary declared down; auto-failover triggered")
 	if err := c.promote(ctx, target); err != nil {
+		if errors.Is(err, errPrimaryAnswers) {
+			// A healthy primary ends the outage. Latching the failure
+			// would ignore a new outage starting before the next tick.
+			c.consecutiveFails.Store(0)
+			c.promotion.Store(promotionIdle)
+			log.Warn().Err(err).Str("secondary", target).Msg("auto-failover aborted")
+			return
+		}
 		c.promotion.Store(promotionFailed)
 		log.Error().Err(err).Str("secondary", target).Msgf(
 			"auto-failover failed; it will not retry until the primary recovers and fails again; "+
@@ -380,6 +393,9 @@ func (c *Controller) promotionSteps(secondary *config.SiteConfig) []promotionSte
 		{"stop application services on secondary", func(ctx context.Context) error {
 			st, err := c.secondaryState(ctx, secondary)
 			if err != nil || !st.InRecovery {
+				return err
+			}
+			if err := c.recheckPrimary(ctx); err != nil {
 				return err
 			}
 			for _, svc := range []string{"puma", "sidekiq"} {
@@ -592,6 +608,17 @@ func (c *Controller) verifyPrimaryDown(ctx context.Context) error {
 	}
 	return fmt.Errorf("primary at %s still answers health checks; refusing to promote (pass --force to override)",
 		c.primaryURL)
+}
+
+// recheckPrimary polls the primary once more directly before the first
+// change: the parity checks take long enough for it to come back. Unlike
+// verifyPrimaryDown it does not trust the cached verdict.
+func (c *Controller) recheckPrimary(ctx context.Context) error {
+	if c.force || c.healthFailures(ctx) >= c.quorum {
+		return nil
+	}
+	c.primaryDown.Store(false)
+	return fmt.Errorf("primary at %s: %w", c.primaryURL, errPrimaryAnswers)
 }
 
 const (
