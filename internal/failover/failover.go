@@ -393,7 +393,8 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	w := c.out
 	_, _ = fmt.Fprintln(w, "\n=== POST-FAILOVER RUNBOOK ===")
 	_, _ = fmt.Fprintf(w, "1. Stop `syncctl serve` wherever it runs, and keep it stopped until the config has the new roles. "+
-		"It still syncs from %s, so it would copy old data over the new primary. "+
+		"It is still configured to sync from %s. syncctl refuses to write to a site that is not a standby, "+
+		"but only stopping it rules out copying old data over the new primary. "+
 		"Swap the roles in the config after step 5, which needs the old roles\n", c.cfg.Primary.Name)
 	_, _ = fmt.Fprintln(w, "2. Update DNS to point to the new primary:", promoted.ExternalURL)
 	_, _ = fmt.Fprintln(w, "3. Re-point CI runners to the new primary coordinator URL")

@@ -229,6 +229,8 @@ curl http://localhost:9101/metrics | grep syncctl
 Key metrics to check:
 - `syncctl_pg_replay_lag_seconds` — should be < 1s.
 - `syncctl_drift_total` — should not be increasing.
+- `syncctl_sync_refused` — 0; 1 means git or file sync is not writing
+  because the site is not a confirmed standby.
 - `syncctl_last_sync_timestamp_seconds` — should be recent.
 
 ### Step 11: Test failover (DRILL — do this on a non-production system)

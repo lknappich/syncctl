@@ -114,6 +114,24 @@ and auto-failover never uses it.
 
 Auto-failover is opt-in and dangerous.
 
+## Sync never writes to a promoted site
+
+Git and file sync (`rsync --delete`, `git fetch --prune`, also when a
+webhook triggers it) write to a site only while its PostgreSQL answers
+`SELECT pg_is_in_recovery()` with true, over the `secondaries[].postgres`
+connection. If it answers false, or cannot be asked, the sync is refused,
+reported as not OK and counted in `syncctl_sync_refused{component}`.
+
+The answer is checked before every run and every two seconds while it
+lasts. A promotion that `serve` runs itself first cancels the running
+syncs, waits for them and starts no new ones until `serve` is restarted.
+
+What remains for a manual `syncctl failover` while a separate `serve`
+runs: a sync already running continues for up to about two seconds after
+the promotion, and a promoted site that cannot be told apart from a
+standby, because `secondaries[].postgres` points at another server, is
+not protected. Stop `serve` before a manual failover.
+
 ## What this is NOT
 
 - Not GitLab Geo. No GitLab EE code is used or reimplemented.
