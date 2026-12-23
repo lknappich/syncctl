@@ -46,9 +46,9 @@ The following table enumerates every `sudo` command the tool runs:
 Configure a locked-down sudoers allowlist on each host rather than
 granting blanket `NOPASSWD: ALL`. Every rule names its exact arguments: a
 wildcard would, depending on the command, give the `syncctl` account
-superuser SQL access or root. `rsync` is the exception, see below. Replace the `<...>` placeholders with the
-values from your config, and set `-p` in the `psql` rule to the
-secondary's `postgres.port`.
+superuser SQL access or root. `rsync` is the exception, see below. Replace
+the `<...>` placeholders with the values from your config, and set `-p` in
+the `psql` rule to the secondary's `postgres.port`.
 
 Any site can become the standby, so install the rules on every site. The
 `adopt-as-secondary` rules are only needed for a role-swap. The

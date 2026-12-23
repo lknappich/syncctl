@@ -624,7 +624,34 @@ func (c *Controller) verifyAdoptTarget(ctx context.Context, oldPrimarySSH string
 		return fmt.Errorf("PostgreSQL on %s was never promoted: it did not take over from the old primary",
 			newPrimary.SSHHost)
 	}
+
+	// The new primary alone does not settle it: after a second failover, back
+	// to the first site, the site left over in between is promoted as well.
+	old, err := pgstate.Query(ctx, c.remote, oldPrimarySSH, c.postgresPort(oldPrimarySSH))
+	switch {
+	case errors.Is(err, pgstate.ErrNotRunning):
+		return nil
+	case err != nil:
+		return fmt.Errorf("cannot tell whether the old primary is still serving, so nothing was changed: %w "+
+			"(it needs the psql sudoers rule from SECURITY.md; if you are sure that this site is not serving, "+
+			"stop it there with `sudo gitlab-ctl stop` and try again)", err)
+	case !old.InRecovery && old.Timeline >= st.Timeline:
+		return fmt.Errorf("PostgreSQL on %s is writable on timeline %d, and %s is only on timeline %d: "+
+			"%s may be the site that is serving, so nothing was changed. Check which site took over last",
+			oldPrimarySSH, old.Timeline, newPrimary.Name, st.Timeline, oldPrimarySSH)
+	}
 	return nil
+}
+
+// postgresPort returns the port configured for the site behind an SSH
+// endpoint, whichever role the config currently gives it.
+func (c *Controller) postgresPort(sshHost string) int {
+	for _, s := range c.cfg.Secondaries {
+		if sameSSHServer(sshHost, s.SSHHost) {
+			return s.Postgres.Port
+		}
+	}
+	return c.cfg.Primary.Postgres.Port
 }
 
 // sameSSHServer compares host and port, whoever logs in. It cannot see that

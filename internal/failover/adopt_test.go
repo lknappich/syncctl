@@ -69,3 +69,40 @@ func TestAdoptDryRunRunsNothing(t *testing.T) {
 		t.Fatalf("dry run sent %q", f.cmds)
 	}
 }
+
+// After a second failover, back to the first site, the site left over from
+// the first one is still writable and on a later timeline too. Naming the
+// two the wrong way round would wipe the one that is serving.
+func TestAdoptAsksTheOldPrimaryToo(t *testing.T) {
+	for name, tc := range map[string]struct {
+		oldPrimary string
+		want       string // empty: adopt goes ahead
+	}{
+		"stopped":            {"", ""},
+		"came back":          {"00000001", ""},
+		"already a standby":  {"standby", ""},
+		"promoted later":     {"00000003", "may be the site that is serving"},
+		"promoted as often":  {"00000002", "may be the site that is serving"},
+		"crash recovery":     {"FATAL:  the database system is starting up", "sudo gitlab-ctl stop"},
+		"not allowed to ask": {"sudo: a password is required", "SECURITY.md"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeSites{timeline: 2, oldPrimary: tc.oldPrimary}
+			fc := drillController(f)
+			fc.SetWipePGData(true)
+			err := fc.AdoptAsSecondary(context.Background(), "p.example:22", "s")
+			if tc.want == "" {
+				if err != nil || !slices.Contains(f.changes(), "p.example:22 sudo gitlab-ctl stop") {
+					t.Fatalf("err = %v, commands %q", err, f.changes())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if got := f.mutations(); len(got) != 0 {
+				t.Fatalf("changed %q", got)
+			}
+		})
+	}
+}

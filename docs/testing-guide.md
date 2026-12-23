@@ -264,6 +264,9 @@ To reverse (make the old primary a secondary again):
 ./bin/syncctl adopt-as-secondary --old-primary-ssh <old_primary:22> -c config.yaml
 ```
 
+It asks PostgreSQL on both sites first and changes nothing unless the new
+primary took over last. A stopped PostgreSQL on the old primary is fine.
+
 ### Step 12: Generate a runbook for your environment
 
 ```sh

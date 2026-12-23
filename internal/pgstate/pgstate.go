@@ -17,7 +17,7 @@ import (
 type State struct {
 	InRecovery bool
 	// Timeline is only known outside recovery. It is 1 on a cluster that
-	// was never promoted.
+	// was never promoted, but also after pg_upgrade, which resets it.
 	Timeline uint32
 }
 
@@ -29,8 +29,20 @@ const hotStandbyOffDetail = "Hot standby mode is disabled"
 // ErrHotStandbyOff says why the state of such a server cannot be read,
 // and how to get there: the restart keeps the data and needs no primary.
 var ErrHotStandbyOff = errors.New("it is in recovery with hot_standby off and rejects all connections, " +
-	"so it may be a standby or a primary recovering from a crash: set postgresql['hot_standby'] = \"on\" in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` " +
-	"and `sudo gitlab-ctl restart postgresql`, then try again")
+	"so it may be a standby or a primary recovering from a crash: set postgresql['hot_standby'] = \"on\" " +
+	"in /etc/gitlab/gitlab.rb there, run `sudo gitlab-ctl reconfigure` and `sudo gitlab-ctl restart postgresql`, then try again")
+
+// ErrNotRunning says that no server listens on the socket.
+var ErrNotRunning = errors.New("PostgreSQL is not running")
+
+// isNotRunning looks at the reason as well: psql asks "Is the server running
+// locally" after every failed connect, also when a busy server has no room
+// for another connection.
+func isNotRunning(message string) bool {
+	const question = "\n\tIs the server running locally"
+	return strings.Contains(message, ": No such file or directory"+question) ||
+		strings.Contains(message, ": Connection refused"+question)
+}
 
 // IsHotStandbyOff reports whether a PostgreSQL message is that rejection.
 func IsHotStandbyOff(message string) bool {
@@ -38,15 +50,18 @@ func IsHotStandbyOff(message string) bool {
 }
 
 // diagnose returns why a failed query failed. Output discards stderr, so
-// the same read-only command is run once more to collect it.
+// the same read-only command is run once more to collect it, in English
+// whatever the remote locale is.
 func diagnose(ctx context.Context, runner sshexec.Runner, host, cmd string, failed error) error {
-	out, err := runner.CombinedOutput(ctx, host, cmd)
+	out, err := runner.CombinedOutput(ctx, host, "env LC_ALL=C "+cmd)
 	msg := strings.TrimSpace(string(out))
 	switch {
 	case err == nil || msg == "":
 		return failed
 	case IsHotStandbyOff(msg):
 		return fmt.Errorf("%w: %w", failed, ErrHotStandbyOff)
+	case isNotRunning(msg):
+		return fmt.Errorf("%w: %w: %s", failed, ErrNotRunning, msg)
 	}
 	const keep = 500
 	if len(msg) > keep {
