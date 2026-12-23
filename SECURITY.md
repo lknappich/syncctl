@@ -31,10 +31,10 @@ The following table enumerates every `sudo` command the tool runs:
 | `sudo gitlab-ctl stop/start sidekiq` | secondary/old-primary | No background jobs while a site is a replica |
 | `sudo gitlab-ctl stop puma`, `stop sidekiq` | secondary | Stop what writes to the database before promotion |
 | `sudo gitlab-ctl stop/start` | secondary/old-primary | Start GitLab after promotion; stop/start the old primary during role-swap |
-| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary | Check whether PostgreSQL is still in recovery (`failover`, and `serve` with `read_only_secondary`) |
+| `sudo -u gitlab-psql psql` (one fixed read-only query) | secondary, old-primary | Check whether PostgreSQL is in recovery (`failover`, `adopt-as-secondary`, and `serve` with `read_only_secondary`) |
 | `sudo -u gitlab-psql pg_ctl promote` | secondary | Promote standby to primary during failover |
-| `sudo ls -A`, `sudo -u gitlab-psql tee`, `sudo rm -f` | old-primary | Role-swap: check that the data directory is empty, stage the replication password over stdin, remove it again |
-| `sudo rm -rf`, `sudo -u gitlab-psql mkdir -p` | old-primary | Empty the PostgreSQL data directory (`adopt-as-secondary --wipe-pgdata` only) |
+| `sudo ls -A`, `sudo -u gitlab-psql tee`, `sudo rm -f` | old-primary | Role-swap: check that the data directory is empty, stage the replication password over stdin, remove it again if the backup fails. Otherwise it stays, readable only by `gitlab-psql`: the new standby connects with it |
+| `sudo rm -rf`, `sudo -u gitlab-psql mkdir -m 700 -p` | old-primary | Empty the PostgreSQL data directory (`adopt-as-secondary --wipe-pgdata` only) |
 | `sudo -u gitlab-psql pg_basebackup` | old-primary | Re-bootstrap as secondary after role-swap |
 | `sudo rsync` | primary (remote) | Read git-owned files during rsync |
 | `sudo -n rsync` | secondary (local) | Start the pull so that it can switch to the data's account (rsync mode and `fs` storage paths); not used when `syncctl` runs as root |
@@ -48,7 +48,7 @@ granting blanket `NOPASSWD: ALL`. Every rule names its exact arguments: a
 wildcard would, depending on the command, give the `syncctl` account
 superuser SQL access or root. `rsync` is the exception, see below. Replace
 the `<...>` placeholders with the values from your config, and set `-p` in
-the `psql` rule to the secondary's `postgres.port`.
+the `psql` rule to that site's `postgres.port`.
 
 Any site can become the standby, so install the rules on every site. The
 `adopt-as-secondary` rules are only needed for a role-swap. The
@@ -80,7 +80,7 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup -h <n
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncctl-pgpass
 # adopt-as-secondary --wipe-pgdata only
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
-syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -p /var/opt/gitlab/postgresql/data
+syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -m 700 -p /var/opt/gitlab/postgresql/data
 ```
 
 The `rsync` rule is root access for the `syncctl` account: `rsync` can

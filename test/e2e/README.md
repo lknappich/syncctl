@@ -5,9 +5,9 @@ and drive the real `syncctl` binary against them. Everything else in the
 repository is mocked; this is the check that the core path works on the real
 software.
 
-Covered today: boot, seed, `doctor`, `pg setup`, `sync`, and a failover drill
-that runs last because it stops `gl-a`. `adopt-as-secondary` comes in a later
-change.
+Covered today: boot, seed, `doctor`, `pg setup`, `sync`, a failover drill that
+stops `gl-a`, and last a role swap that starts `gl-a` again and turns it into a
+replica of `gl-b` with `adopt-as-secondary --wipe-pgdata`.
 
 The drill is limited by `gl-b` running only PostgreSQL and sshd. It proves the
 promotion, a write on the promoted database, that `sync` refuses the promoted

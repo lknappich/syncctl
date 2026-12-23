@@ -224,7 +224,8 @@ func syncctlConfig() string {
 		}
 		return b.String()
 	}
-	secondaryBlock := site("    ", secondary, "127.0.0.1", "syncctl@127.0.0.1:22")
+	// By name, not 127.0.0.1: after a role swap gl-a connects to it too.
+	secondaryBlock := site("    ", secondary, secondary, "syncctl@127.0.0.1:22")
 	secondaryBlock = "  -" + secondaryBlock[3:]
 	return "primary:\n" + site("  ", primary, primary, "syncctl@"+primary+":22") +
 		"secondaries:\n" + secondaryBlock +

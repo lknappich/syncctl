@@ -129,13 +129,15 @@ After promoting that site, set ` + "`'enabled' => false`" + ` and reconfigure ag
 
 ## 2. Role-Swap: Re-attach Old Primary as Secondary
 
-When the old primary comes back online:
+When the old primary comes back online, stop GitLab there first
+(` + "`sudo gitlab-ctl stop`" + `), then run:
 
     syncctl adopt-as-secondary --old-primary-ssh {{or .Primary.SSHHost "<old-primary-host:port>"}}{{if gt (len .Secondaries) 1}} --new-primary <promoted-secondary>{{end}}
 
 This runs pg_basebackup from the new primary and reconfigures the old
-primary as a read-only secondary. It first checks that the new primary is
-promoted, and changes nothing otherwise.
+primary as a read-only secondary. It changes nothing if the new primary was
+not promoted, or if PostgreSQL on the old one is still writable: that may be
+the site that is serving.
 {{if gt (len .Secondaries) 1}}
 With more than one secondary configured, ` + "`--new-primary`" + ` is required:
 re-basing from the wrong site would replicate a stale replica over this

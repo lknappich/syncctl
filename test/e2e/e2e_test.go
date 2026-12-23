@@ -430,6 +430,7 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 
 	// The drill destroys the replication pair, so it stays last.
 	failoverDrill(t, ctx, step)
+	roleSwap(t, ctx, step)
 }
 
 // checkPassed reports whether doctor printed a PASS line for the named check.

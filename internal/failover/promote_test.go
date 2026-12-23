@@ -2,6 +2,7 @@ package failover
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,6 +29,8 @@ type fakeSites struct {
 	// The old primary's answer to the state query; empty means that its
 	// PostgreSQL is stopped.
 	oldPrimary string
+	// What the process check prints there; empty means no postgres process.
+	oldProcess string
 
 	// Installed GitLab version per host, and PostgreSQL version per
 	// database host; unset means the same on both sites.
@@ -59,6 +62,8 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 			return []byte("db_key_base: " + v + "\n"), nil
 		}
 		return []byte("db_key_base: samekey\n"), nil
+	case strings.Contains(cmd, "pgrep"):
+		return []byte(cmp.Or(f.oldProcess, "1") + "\n"), nil
 	case strings.Contains(cmd, "pg_is_in_recovery") && host != "s.example:22":
 		if f.oldPrimary == "" {
 			return []byte("psql: error: connection to server on socket \"/var/opt/gitlab/postgresql/.s.PGSQL.5432\" failed: " +
@@ -103,7 +108,7 @@ func (f *fakeSites) changes() []string {
 		switch {
 		case strings.Contains(cmd, "db_key_base") || strings.Contains(cmd, "version-manifest"):
 			continue
-		case strings.Contains(cmd, "pg_is_in_recovery"):
+		case strings.Contains(cmd, "pg_is_in_recovery"), strings.Contains(cmd, "pgrep"):
 			cmd = "query state"
 			if len(out) > 0 && out[len(out)-1] == cmd {
 				continue
