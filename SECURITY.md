@@ -46,7 +46,7 @@ The following table enumerates every `sudo` command the tool runs:
 Configure a locked-down sudoers allowlist on each host rather than
 granting blanket `NOPASSWD: ALL`. Every rule names its exact arguments: a
 wildcard would, depending on the command, give the `syncctl` account
-superuser SQL access or root. Replace the `<...>` placeholders with the
+superuser SQL access or root. `rsync` is the exception, see below. Replace the `<...>` placeholders with the
 values from your config, and set `-p` in the `psql` rule to the
 secondary's `postgres.port`.
 
@@ -56,10 +56,6 @@ Any site can become the standby, so install the rules on every site. The
 at any time; add them for the role-swap and remove them afterwards. A `:`,
 `,` or `=` in a placeholder value, as in an IPv6 address, has to be written
 with a leading `\`.
-
-`rsync` cannot be given a safe rule: the command line it runs on the remote
-side varies, and a rule that fits it, `/usr/bin/rsync *`, lets the account
-write any file as root. Add one only if you accept that.
 
 Example:
 
@@ -74,6 +70,8 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote -W -
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -A 20 db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c db_key_base /var/opt/gitlab/gitlab-rails/etc/secrets.yml
 syncctl ALL=(root) NOPASSWD: /usr/bin/grep -c gitlab_rails\\\\\['db_key_base'\\\\\] /etc/gitlab/gitlab.rb
+syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
+syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
 # adopt-as-secondary, on the old primary
 syncctl ALL=(root) NOPASSWD: /usr/bin/ls -A /var/opt/gitlab/postgresql/data
 syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/tee /var/opt/gitlab/postgresql/.syncctl-pgpass
@@ -83,8 +81,6 @@ syncctl ALL=(root) NOPASSWD: /usr/bin/rm -f -- /var/opt/gitlab/postgresql/.syncc
 # adopt-as-secondary --wipe-pgdata only
 syncctl ALL=(root) NOPASSWD: /usr/bin/rm -rf -- /var/opt/gitlab/postgresql/data
 syncctl ALL=(gitlab-psql) NOPASSWD: /usr/bin/mkdir -p /var/opt/gitlab/postgresql/data
-syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
-syncctl ALL=(root) NOPASSWD: /usr/bin/rsync *
 ```
 
 The `rsync` rule is root access for the `syncctl` account: `rsync` can
