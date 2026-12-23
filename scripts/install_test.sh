@@ -105,6 +105,219 @@ expect_success "the setting appears once" test "$(grep -c known_hosts_file "$wor
 printf 'ssh:\n  strict_host_key_checking: "yes"\n' >"$work/cfg-own-ssh.yaml"
 expect_failure "an existing ssh section without the setting is left for the admin" add_known_hosts_setting "$work/cfg-own-ssh.yaml"
 
+# Update tests run install.sh's real main() in its own bash process, so
+# set -e and traps behave as installed, against an install below $work/host
+# with systemd and root-only steps stubbed out.
+cat >"$work/harness.sh" <<'SH'
+source "$INSTALL_SH"
+host=$HOST
+BIN=$host/bin/syncctl
+UNIT=$host/systemd/syncctl.service
+ETC_DIR=$host/etc
+CONFIG=$ETC_DIR/config.yaml
+ENV_FILE=$ETC_DIR/syncctl.env
+SVC_HOME=$host/home
+preflight() { :; }
+ensure_user() { :; }
+configure() { echo configure >>"$host/calls"; return 1; }
+runuser() {
+	shift 3
+	"$@"
+}
+systemd-run() {
+	while [[ $1 == -* ]]; do
+		if [[ $1 == -p ]]; then
+			echo "run $2" >>"$host/calls"
+			shift
+		fi
+		shift
+	done
+	"$@"
+}
+start_service() {
+	echo 0 >"$host/ticks"
+	echo 0 >"$host/restarts"
+	if grep -q CRASH_AT_ONCE "$BIN"; then
+		echo activating >"$host/state"
+	else
+		echo active >"$host/state"
+	fi
+}
+systemctl() {
+	case $1 in
+	is-enabled) [[ -f $host/enabled ]] ;;
+	is-active)
+		cat "$host/state"
+		[[ $(cat "$host/state") == active ]]
+		;;
+	show)
+		case $3 in
+		ActiveState) cat "$host/state" ;;
+		NRestarts) cat "$host/restarts" ;;
+		esac
+		;;
+	restart)
+		echo restart >>"$host/calls"
+		start_service
+		;;
+	*) echo "$1" >>"$host/calls" ;;
+	esac
+}
+sleep() {
+	local ticks
+	ticks=$(($(cat "$host/ticks") + 1))
+	echo "$ticks" >"$host/ticks"
+	((ticks == 3)) || return 0
+	if grep -q CRASH_LATER "$BIN"; then echo activating >"$host/state"; fi
+	if grep -q CRASH_AND_RETURN "$BIN"; then echo 1 >"$host/restarts"; fi
+	if grep -q INTERRUPT "$BIN"; then kill -TERM $$; fi
+}
+journalctl() { echo "fake journal: the new binary crashed"; }
+main "$@"
+SH
+
+# fake_release NAME [MARKER] builds $work/NAME.tar.gz around a shell
+# script that stands in for the binary. MARKER tells the stubs how it
+# misbehaves.
+fake_release() {
+	local name=$1 marker=${2:-} src="$work/rel-$1"
+	mkdir -p "$src/deploy"
+	cat >"$src/syncctl" <<SH
+#!/usr/bin/env bash
+# $marker
+case \$1 in
+version) echo "syncctl $name" ;;
+config-validate)
+	if [[ \$(sed -n 2p "\$0") == *REJECT_CONFIG ]]; then
+		echo "error: parse config: field bogus not found" >&2
+		exit 1
+	fi
+	;;
+esac
+SH
+	chmod 0755 "$src/syncctl"
+	printf '# unit of %s\n' "$name" >"$src/deploy/syncctl.service"
+	tar -czf "$work/$name.tar.gz" -C "$src" syncctl deploy/syncctl.service
+}
+
+# new_host STATE sets up an enabled, configured install of release v1.
+new_host() {
+	host=$work/host
+	rm -rf "$host"
+	mkdir -p "$host/bin" "$host/systemd" "$host/etc" "$host/home/.ssh"
+	cp "$work/rel-v1/syncctl" "$host/bin/syncctl"
+	cp "$work/rel-v1/deploy/syncctl.service" "$host/systemd/syncctl.service"
+	echo 'primary: {}' >"$host/etc/config.yaml"
+	echo 'A="b"' >"$host/etc/syncctl.env"
+	echo 'ssh-ed25519 AAAA test' >"$host/home/.ssh/id_ed25519.pub"
+	touch "$host/enabled" "$host/calls"
+	echo "$1" >"$host/state"
+	echo 0 >"$host/restarts"
+	echo 0 >"$host/ticks"
+}
+
+# update RELEASE runs install.sh on the fake host; sets $status and $work/update.out.
+update() {
+	status=0
+	HOST=$work/host INSTALL_SH=$repo/scripts/install.sh \
+		bash "$work/harness.sh" --archive "$work/$1.tar.gz" >"$work/update.out" 2>&1 </dev/null || status=$?
+}
+
+installed_is() {
+	cmp "$work/rel-$1/syncctl" "$work/host/bin/syncctl" &&
+		cmp "$work/rel-$1/deploy/syncctl.service" "$work/host/systemd/syncctl.service"
+}
+said() { grep -q -- "$1" "$work/update.out" || { cat "$work/update.out"; return 1; }; }
+restarts_called() { grep -cx restart "$work/host/calls" || true; }
+no_leftovers() { test -z "$(find "$work/host" -name '*.new')"; }
+
+fake_release v1
+fake_release v2
+fake_release v2-invalid REJECT_CONFIG
+fake_release v2-crash CRASH_AT_ONCE
+fake_release v2-late CRASH_LATER
+fake_release v2-flap CRASH_AND_RETURN
+fake_release v2-interrupt INTERRUPT
+
+new_host active
+update v2
+expect_success "healthy update succeeds" test "$status" = 0
+expect_success "healthy update installs the new binary and unit" installed_is v2
+expect_success "healthy update restarts once" test "$(restarts_called)" = 1
+expect_success "healthy update says so" said 'restarted the syncctl service'
+expect_success "healthy update keeps the previous binary" cmp "$work/rel-v1/syncctl" "$work/host/bin/syncctl.prev"
+expect_success "healthy update keeps the previous unit" cmp "$work/rel-v1/deploy/syncctl.service" "$work/host/systemd/syncctl.service.prev"
+expect_success "new binary is checked as the service user" grep -qx "run User=$SVC_USER" "$work/host/calls"
+expect_success "new binary is checked with the service's environment" grep -qx "run EnvironmentFile=$work/host/etc/syncctl.env" "$work/host/calls"
+expect_success "healthy update leaves no temp files" no_leftovers
+
+: >"$work/host/calls"
+update v2
+expect_success "unchanged re-run succeeds" test "$status" = 0
+expect_success "unchanged re-run does not restart" test "$(restarts_called)" = 0
+expect_success "unchanged re-run keeps the previous binary" cmp "$work/rel-v1/syncctl" "$work/host/bin/syncctl.prev"
+
+new_host active
+update v2-invalid
+expect_success "rejected config fails the update" test "$status" != 0
+expect_success "rejected config leaves the old install" installed_is v1
+expect_success "rejected config does not restart" test "$(restarts_called)" = 0
+expect_success "rejected config shows the validator output" said 'field bogus not found'
+expect_success "rejected config says nothing changed" said 'nothing was changed'
+expect_success "rejected config leaves no temp files" no_leftovers
+
+for release in v2-crash v2-late v2-flap; do
+	new_host active
+	update "$release"
+	expect_success "$release: update fails" test "$status" != 0
+	expect_success "$release: old install is restored" installed_is v1
+	expect_success "$release: old version is restarted" test "$(restarts_called)" = 2
+	expect_success "$release: journal of the failed start is shown" said 'fake journal'
+	expect_success "$release: message names the running version" said 'syncctl v1 is running again'
+done
+
+new_host inactive
+update v2
+expect_success "stopped service: update succeeds" test "$status" = 0
+expect_success "stopped service: new binary is installed" installed_is v2
+expect_success "stopped service: it is not started" test "$(restarts_called)" = 0
+expect_success "stopped service: the script says so" said 'left stopped'
+
+new_host failed
+update v2
+expect_success "failed service is restarted by an update" test "$(restarts_called)" = 1
+
+new_host active
+cp "$work/rel-v2-crash/syncctl" "$work/host/bin/syncctl"
+cp "$work/rel-v2-crash/deploy/syncctl.service" "$work/host/systemd/syncctl.service"
+update v2-late
+expect_success "broken previous version: update fails" test "$status" != 0
+expect_success "broken previous version: not reported as running" said 'does not stay up either'
+
+new_host active
+update v2-interrupt
+expect_success "interrupted update fails" test "$status" != 0
+expect_success "interrupted update restores the old install" installed_is v1
+expect_success "interrupted update restarts the old version" test "$(restarts_called)" = 2
+expect_success "interrupted update leaves no temp files" no_leftovers
+
+new_host inactive
+rm "$work/host/enabled"
+update v2-invalid
+expect_success "configured but disabled: rejected config leaves the old install" installed_is v1
+
+new_host inactive
+rm "$work/host/enabled" "$work/host/bin/syncctl" "$work/host/etc/config.yaml" "$work/host/etc/syncctl.env"
+update v2
+expect_success "fresh install succeeds" test "$status" = 0
+expect_success "fresh install installs and configures" installed_is v2
+expect_success "fresh install runs configure" grep -qx configure "$work/host/calls"
+
+new_host active
+rm "$work/host/bin/syncctl"
+update v2
+expect_success "enabled install with a missing binary is repaired" installed_is v2
+
 if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 	pubkey="$SVC_HOME/.ssh/id_ed25519.pub"
 	expect_success "install from archive" sudo bash "$repo/scripts/install.sh" --archive "$work/with-unit.tar.gz"
@@ -145,6 +358,25 @@ if [[ ${CI:-} == true ]] && sudo -n true 2>/dev/null; then
 		test "$(sudo bash -c "source '$repo/scripts/install.sh'; with_env runuser -u $SVC_USER -- printenv S3_SK")" = e
 	expect_success "env file stays root-only" test "$(sudo stat -c '%U:%G %a' "$ENV_FILE")" = "root:root 600"
 	expect_failure "host keys are not pinned without confirmation" sudo test -e "$KNOWN_HOSTS"
+
+	# An enabled but stopped service exercises the real systemd-run
+	# config check without needing a database.
+	sudo systemctl enable --quiet syncctl
+	cp "$BIN" "$work/installed-before"
+	mkdir -p "$work/next"
+	tar -xzf "$work/with-unit.tar.gz" -C "$work/next"
+	printf 'next' >>"$work/next/syncctl"
+	tar -czf "$work/next.tar.gz" -C "$work/next" syncctl deploy/syncctl.service
+	sudo cp "$CONFIG" "$work/config.good"
+	printf '\nbogus_key: 1\n' | sudo tee -a "$CONFIG" >/dev/null
+	expect_failure "update with a rejected config fails" sudo bash "$repo/scripts/install.sh" --archive "$work/next.tar.gz"
+	expect_success "rejected update keeps the installed binary" cmp "$work/installed-before" "$BIN"
+	sudo cp "$work/config.good" "$CONFIG"
+	expect_success "update of a stopped service succeeds" sudo bash "$repo/scripts/install.sh" --archive "$work/next.tar.gz"
+	expect_success "update installs the new binary" cmp "$work/next/syncctl" "$BIN"
+	expect_success "update keeps the previous binary" cmp "$work/installed-before" "$BIN.prev"
+	expect_failure "update does not start a stopped service" systemctl is-active --quiet syncctl
+	sudo systemctl disable --quiet syncctl
 else
 	printf 'skip full install (needs CI=true and passwordless sudo)\n'
 fi
