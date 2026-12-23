@@ -29,6 +29,9 @@ type fakeSites struct {
 	// database host; unset means the same on both sites.
 	gitlab, postgres map[string]string
 
+	// db_key_base per host; unset means the same on both sites.
+	dbKey map[string]string
+
 	// failOn makes the first command containing the substring fail.
 	failOn string
 }
@@ -48,6 +51,9 @@ func (f *fakeSites) Output(_ context.Context, host, cmd string) ([]byte, error) 
 		}
 		return []byte("gitlab-ce 18.5.1\n"), nil
 	case strings.Contains(cmd, "db_key_base"):
+		if v := f.dbKey[host]; v != "" {
+			return []byte("db_key_base: " + v + "\n"), nil
+		}
 		return []byte("db_key_base: samekey\n"), nil
 	case strings.Contains(cmd, "pg_is_in_recovery"):
 		if f.promoting && f.recoverySQL >= 0 {
@@ -74,14 +80,15 @@ func (f *fakeSites) CombinedOutput(ctx context.Context, host, cmd string) ([]byt
 	return f.Output(ctx, host, cmd)
 }
 
-// changes returns the commands sent to the secondary that are not reads,
-// in order, plus the state queries collapsed to "query state".
+// changes returns the commands that are not parity reads, in order, plus the
+// state queries collapsed to "query state". A command sent to any host but
+// the secondary keeps the host in front, so it cannot go unnoticed.
 func (f *fakeSites) changes() []string {
 	var out []string
 	for _, c := range f.cmds {
-		cmd, ok := strings.CutPrefix(c, "s.example:22 ")
+		cmd := strings.TrimPrefix(c, "s.example:22 ")
 		switch {
-		case !ok || strings.Contains(cmd, "db_key_base") || strings.Contains(cmd, "version-manifest"):
+		case strings.Contains(cmd, "db_key_base") || strings.Contains(cmd, "version-manifest"):
 			continue
 		case strings.Contains(cmd, "pg_is_in_recovery"):
 			cmd = "query state"
@@ -338,6 +345,9 @@ func TestPreconditionFailureChangesNothing(t *testing.T) {
 			fc.healthURLs = nil
 		},
 		"secondary postgres unreadable": func(f *fakeSites, _ *Controller) { f.failOn = "pg_is_in_recovery" },
+		"db_key_base mismatch": func(f *fakeSites, _ *Controller) {
+			f.dbKey = map[string]string{"s.example:22": "otherkey"}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newStandby()
@@ -480,5 +490,12 @@ func TestPromoteContinuesWhenVersionsCannotBeCompared(t *testing.T) {
 				t.Fatal("not promoted")
 			}
 		})
+	}
+}
+
+func TestChangesReportsCommandsToOtherHosts(t *testing.T) {
+	f := &fakeSites{cmds: []string{"p.example:22 sudo gitlab-ctl stop", "s.example:22 " + cmdStart}}
+	if got, want := f.mutations(), []string{"p.example:22 sudo gitlab-ctl stop", cmdStart}; !slices.Equal(got, want) {
+		t.Fatalf("mutations = %q, want %q", got, want)
 	}
 }
