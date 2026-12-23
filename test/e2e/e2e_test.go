@@ -118,6 +118,10 @@ func TestE2E(t *testing.T) {
 
 		const sudoers = `syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start
+syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop puma
+syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop sidekiq
+syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl start sidekiq
+syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/psql -X -h /var/opt/gitlab/postgresql -p 5432 -d postgres -Atc SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE substring(pg_walfile_name(pg_current_wal_lsn()) for 8) END
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
 syncctl ALL=(root) NOPASSWD: /opt/gitlab/embedded/bin/gitlab-rails runner *
@@ -320,6 +324,9 @@ ALTER ROLE gitlab WITH PASSWORD '%[3]s';`, replicationUser, replicationPassword,
 			t.Fatalf("postgres reconciler not OK:\n%s", syncOut)
 		}
 	})
+
+	// The drill destroys the replication pair, so it stays last.
+	failoverDrill(t, ctx, step)
 }
 
 // checkPassed reports whether doctor printed a PASS line for the named check.
