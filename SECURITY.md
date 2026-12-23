@@ -41,7 +41,10 @@ The following table enumerates every `sudo` command the tool runs:
 ### Recommended sudoers configuration
 
 Configure a locked-down sudoers allowlist on each host rather than
-granting blanket `NOPASSWD: ALL`. Example for the secondary:
+granting blanket `NOPASSWD: ALL`. The `psql` rule must name its exact
+arguments, with `-p` matching the secondary's `postgres.port`: a wildcard
+would give the `syncctl` account superuser SQL access. Example for the
+secondary:
 
 ```
 syncctl ALL=(root) NOPASSWD: /usr/bin/gitlab-ctl stop
@@ -54,10 +57,6 @@ syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_ctl promote *
 syncctl ALL=(gitlab-psql) NOPASSWD: /opt/gitlab/embedded/bin/pg_basebackup *
 syncctl ALL=(root) NOPASSWD: /usr/bin/cat /etc/gitlab/gitlab-secrets.json
 ```
-
-The `psql` rule must name the exact arguments, with `-p` matching the
-secondary's `postgres.port`. A wildcard would give the `syncctl` account
-superuser SQL access.
 
 The `cat` rule must be an exact-argument rule as shown. Never use a
 wildcard such as `/usr/bin/cat *`: that would let the `syncctl` account
