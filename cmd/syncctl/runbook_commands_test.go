@@ -175,3 +175,22 @@ primary:
 	}
 	return path
 }
+
+// A command pasted without -c reads ./config.yaml: another site's, or none.
+func TestFailoverPrintsCommandsWithTheConfigItUsed(t *testing.T) {
+	cfgPath := writeRunbookCommandsConfig(t, []string{"s1"}, "p:22")
+	out := captureRunbookStdout(t, func() error {
+		root := newRootCmd()
+		root.SetArgs([]string{"-c", cfgPath, "--dry-run", "failover", "--secondary", "s1"})
+		return root.Execute()
+	})
+	printed := printedSyncctlCommands(out)
+	if len(printed) == 0 {
+		t.Fatalf("no command printed:\n%s", out)
+	}
+	for _, line := range printed {
+		if !strings.Contains(line, " -c "+cfgPath+" ") {
+			t.Errorf("`syncctl %s` does not pass -c %s", line, cfgPath)
+		}
+	}
+}

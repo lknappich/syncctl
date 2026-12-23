@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -216,7 +217,7 @@ func newServeCmd(g *globalFlags) *cobra.Command {
 
 			// Failover controller (optional).
 			if cfg.Sync.FailoverEnabled && cfg.Failover != nil {
-				fc := failover.New(cfg, g.dryRun)
+				fc := newFailoverController(cfg, g)
 				go func() { fc.Run(ctx); errCh <- nil }()
 			}
 
@@ -581,7 +582,7 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 10*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetForce(force)
 			fc.SetResume(resume)
 			return fc.Promote(ctx, target)
@@ -595,6 +596,17 @@ func newFailoverCmd(g *globalFlags) *cobra.Command {
 	cmd.Flags().BoolVar(&resume, "resume", false,
 		"finish a failover that stopped after promotion: accept a secondary that is already writable")
 	return cmd
+}
+
+func newFailoverController(cfg *config.Config, g *globalFlags) *failover.Controller {
+	fc := failover.New(cfg, g.dryRun)
+	// Absolute, because the printed command may be run from elsewhere.
+	path, err := filepath.Abs(g.configPath)
+	if err != nil {
+		path = g.configPath
+	}
+	fc.SetConfigPath(path)
+	return fc
 }
 
 // failoverTarget refuses to fall back to Secondaries[0] when several are
@@ -649,7 +661,7 @@ func newAdoptCmd(g *globalFlags) *cobra.Command {
 			defer sigCancel()
 			ctx, cancel := context.WithTimeout(sigCtx, 30*time.Minute)
 			defer cancel()
-			fc := failover.New(cfg, g.dryRun)
+			fc := newFailoverController(cfg, g)
 			fc.SetWipePGData(wipePGData)
 			return fc.AdoptAsSecondary(ctx, oldPrimarySSH, newPrimaryName)
 		},

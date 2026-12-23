@@ -37,6 +37,7 @@ type Controller struct {
 	force         bool
 	resume        bool
 	wipePGData    bool
+	configPath    string
 	client        *http.Client
 	out           io.Writer
 	remote        sshexec.Runner
@@ -124,6 +125,19 @@ func (c *Controller) SetResume(resume bool) { c.resume = resume }
 // and irreversible; gate it behind an explicit operator flag.
 func (c *Controller) SetWipePGData(wipe bool) { c.wipePGData = wipe }
 
+// SetConfigPath is the config the printed commands pass with -c: without it
+// a pasted command reads ./config.yaml.
+func (c *Controller) SetConfigPath(path string) { c.configPath = path }
+
+// command renders the start of a syncctl command for the operator.
+func (c *Controller) command(subcommand string) string {
+	cmd := "syncctl " + subcommand
+	if c.configPath != "" {
+		cmd += " -c " + shellquote.Quote(c.configPath)
+	}
+	return cmd
+}
+
 // Run starts the health-check loop. Blocks until ctx is cancelled.
 func (c *Controller) Run(ctx context.Context) {
 	log.Info().Dur("interval", c.checkInterval).Int("quorum", c.quorum).
@@ -156,7 +170,7 @@ func (c *Controller) check(ctx context.Context) {
 			if c.autoFailover {
 				c.autoPromote(ctx)
 			} else {
-				log.Error().Msg("primary declared down; auto-failover disabled — run `syncctl failover` manually")
+				log.Error().Msg("primary declared down; auto-failover disabled — run `" + c.command("failover") + "` manually")
 			}
 		}
 	} else {
@@ -202,7 +216,8 @@ func (c *Controller) autoPromote(ctx context.Context) {
 		c.promotion.Store(promotionFailed)
 		log.Error().Err(err).Str("secondary", target).Msgf(
 			"auto-failover failed; it will not retry until the primary recovers and fails again; "+
-				"to retry now run `syncctl failover --secondary %s --yes`, or the command in the error if it names one", shellquote.Quote(target))
+				"to retry now run `%s --secondary %s --yes`, or the command in the error if it names one",
+			c.command("failover"), shellquote.Quote(target))
 		return
 	}
 	c.promotion.Store(promotionDone)
@@ -243,8 +258,8 @@ func (c *Controller) autoFailoverTarget() (string, error) {
 	default:
 		return "", fmt.Errorf(
 			"%d secondaries configured and failover.promote_secondary is unset; "+
-				"refusing to choose one by config order — set it, or promote manually with `syncctl failover --secondary <name> --yes`",
-			len(c.cfg.Secondaries))
+				"refusing to choose one by config order — set it, or promote manually with `%s --secondary <name> --yes`",
+			len(c.cfg.Secondaries), c.command("failover"))
 	}
 }
 
@@ -337,7 +352,7 @@ func (c *Controller) Promote(ctx context.Context, secondaryName string) error {
 // resumeCommand keeps --force when it was given: without it the same run
 // would be refused while the primary still answers.
 func (c *Controller) resumeCommand(secondaryName string) string {
-	cmd := "syncctl failover --secondary " + shellquote.Quote(secondaryName) + " --yes"
+	cmd := c.command("failover") + " --secondary " + shellquote.Quote(secondaryName) + " --yes"
 	if c.force {
 		cmd += " --force"
 	}
@@ -354,8 +369,8 @@ func (c *Controller) printPostFailoverRunbook(promoted *config.SiteConfig) {
 	_, _ = fmt.Fprintln(w, "1. Update DNS to point to the new primary:", promoted.ExternalURL)
 	_, _ = fmt.Fprintln(w, "2. Re-point CI runners to the new primary coordinator URL")
 	_, _ = fmt.Fprintln(w, "3. Update any integrations that reference the old primary URL")
-	_, _ = fmt.Fprintf(w, "4. When the old primary recovers, run: syncctl adopt-as-secondary --new-primary %s --old-primary-ssh %s\n",
-		shellquote.Quote(promoted.Name), oldPrimarySSH)
+	_, _ = fmt.Fprintf(w, "4. When the old primary recovers, run: %s --new-primary %s --old-primary-ssh %s\n",
+		c.command("adopt-as-secondary"), shellquote.Quote(promoted.Name), oldPrimarySSH)
 	_, _ = fmt.Fprintln(w, "5. Verify webhook secrets and access tokens work (behavioral check)")
 	_, _ = fmt.Fprintln(w, "Registry: if you set it read-only on this site (maintenance readonly in registry['storage'] "+
 		"in gitlab.rb), disable that and run `gitlab-ctl reconfigure`, or pushes keep failing")
@@ -449,7 +464,7 @@ func (c *Controller) promotePostgres(ctx context.Context, secondary *config.Site
 				cause = err
 			}
 			return fmt.Errorf("PostgreSQL on %s did not leave recovery within %s (%w); "+
-				"the promotion may still be in progress: check the PostgreSQL log and re-run `syncctl failover`",
+				"the promotion may still be in progress: check the PostgreSQL log first",
 				secondary.SSHHost, c.promoteTimeout, cause)
 		case <-time.After(c.promotePoll):
 		}
